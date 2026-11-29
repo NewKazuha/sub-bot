@@ -455,12 +455,10 @@ export function extractEpisodesFromText(text) {
   // Range matching: "07 & 08", "07-08", "07_08", "07 to 08"
   const rangeMatch = cleaned.match(/(\d{1,4})\s*(?:[-&~–]|to|and)\s*(\d{1,4})/i);
   if (rangeMatch) {
-    // "S01 - 02" / "Season 1 - 02" / "Season2 - 05" is a season + an
-    // episode, NOT a range — the "2 - 05" inside these names must not
-    // expand to episodes 2..5. The single-number pass below still extracts
-    // the episode ("05" → 5). Mirrors extractExplicitEpisodeRange.
+    // "S01 - 02" / "Season 1 - 02" / "Part 2 - 08" / "Cour 2 - 08" are period
+    // markers + episode, NOT ranges — never expand to 2..8.
     const head = cleaned.slice(0, rangeMatch.index) + rangeMatch[1];
-    if (!/(?:S\d{1,2}|Season\s*\d{1,2}|Season)\s*$/i.test(head)) {
+    if (!/\b(?:[SP]\d{1,2}|(?:Season|Part|Cour)\s*\d{1,2}|Season|Part|Cour)\s*$/i.test(head)) {
       const start = parseInt(rangeMatch[1], 10);
       const end = parseInt(rangeMatch[2], 10);
       if (!isNaN(start) && !isNaN(end) && Math.abs(end - start) <= 50) {
@@ -474,10 +472,10 @@ export function extractEpisodesFromText(text) {
   // Single numbers: " - 08", "E08", "EP08", "Episode 8", " #8", " [08]"
   const singleMatches = cleaned.matchAll(/(?:-\s*|ep(?:isode)?\s*|e\s*|#\s*|\[|\s+)(\d{1,4})(?:\s*v\d+)?(?:\s*\]|\s*\[|\s*\(|\s*\.|\s*$|\s+)/gi);
   for (const m of singleMatches) {
-    // A spelled-out season number ("Season 2 - 05") is a season, not an
-    // episode: skip the "2" that the whitespace prefix would otherwise add.
+    // A period number ("Season 2 - 05", "Part 2 - 08") is not an episode:
+    // skip the "2" that the whitespace prefix would otherwise add.
     const head = cleaned.slice(0, m.index) + m[1];
-    if (/(?:S\d{1,2}|Season\s*\d{1,2}|Season)\s*$/i.test(head)) continue;
+    if (/\b(?:[SP]\d{1,2}|(?:Season|Part|Cour)\s*\d{1,2}|Season|Part|Cour)\s*$/i.test(head)) continue;
     const num = m[1].replace(/^0+/, '') || '0';
     eps.add(num);
   }

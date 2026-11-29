@@ -16,6 +16,7 @@ import {
   cloudKindOfUrl,
   isProviderHostUrl,
   chooseVideoCandidate,
+  extractEpisodesFromText,
   listPcloudFolderStrict,
   downloadPcloudEntryToDisk,
   findBestFileInPcloud,
@@ -525,4 +526,10 @@ test('getSafeTelegramFileName preserves Tougen Anki arc title and never leaves t
 
   const notFraction = getSafeTelegramFileName('[Team] Show 1/24 Edition 01/2 - 03', '.ass');
   assert.equal(notFraction, '[Team] Show 1 24 Edition 01 2 - 03.ass');
+});
+
+test('extractEpisodesFromText does not expand Part 2 - 08 or Cour 2 - 05 into ranges', () => {
+  assert.deepEqual(extractEpisodesFromText('[Disney+] Yozakura-san Chi no Daisakusen 2nd Season Part 2 - 08.ass'), ['8']);
+  assert.deepEqual(extractEpisodesFromText('[CR] Diamond no Ace: Act II Second Season Part 2 - 08.ass'), ['8']);
+  assert.deepEqual(extractEpisodesFromText('[Sub] Show Cour 2 - 05.ass'), ['5']);
 });

@@ -364,6 +364,27 @@ export function loadPostedIds() {
     // Marker present → migration already applied: never re-erase retracted
     // keys. Keep the marker in the set so savePostedIds() writes it back —
     // it is a fixed version record no release-key generator can produce.
+    if (set.has(RETRACTION_MARKER)) {
+      // One-time self-healing unblock for the two Part 2 - 08 Erai releases
+      // skipped before extractEpisodeNumber ignored "Part 2 - XX" period prefixes.
+      // Stops as soon as the legitimate episode-08 keys are present.
+      if (!set.has('official_ep_8_yozakura_san')) {
+        for (const k of [
+          'tg_-1002084152036_11561',
+          'disney_yozakura_san_chi_no_daisakusen_2nd_season_part_2_08',
+          'yozakura_san_chi_no_daisakusen_2nd_season_part_2_08',
+          'official_yozakura_san_chi_no_daisakusen_2nd_season_part_2_08',
+        ]) set.delete(k);
+      }
+      if (!set.has('official_ep_8_diamond_ace')) {
+        for (const k of [
+          'tg_-1002084152036_11562',
+          'crunchyroll_diamond_no_ace_act_ii_second_season_part_2_08',
+          'diamond_no_ace_act_2_second_season_part_2_08',
+          'official_diamond_no_ace_act_2_second_season_part_2_08',
+        ]) set.delete(k);
+      }
+    }
     return set;
   };
 
@@ -604,11 +625,12 @@ export function extractEpisodeNumber(text) {
   const cleaned = text.replace(/\[\+fonts?\]|\.ass|\.srt|\.zip|\.rar|\.7z/gi, '');
 
   // Range matching: "01-12", "01~03", "01 to 12" -> ranges are batches, not single episodes
-  // But skip if preceded by S/Season (e.g. "S01 - 02" = Season 1 Episode 2, NOT a range)
-  const rangeMatch = cleaned.match(/(S(?:eason)?\s*)?(\d{1,4})\s*(?:[-&~–]|to|and)\s*(\d{1,4})/i);
-  if (rangeMatch && !rangeMatch[1]) {
-    const start = parseInt(rangeMatch[2], 10);
-    const end = parseInt(rangeMatch[3], 10);
+  // But skip period markers like "S01 - 02", "Season 2 - 08", "Part 2 - 08", "Cour 2 - 08", "P2 - 08"
+  for (const rangeMatch of cleaned.matchAll(/(\d{1,4})\s*(?:[-&~–]|to|and)\s*(\d{1,4})/gi)) {
+    const head = cleaned.slice(0, rangeMatch.index);
+    if (/\b(?:part|cour|season|[ps])\s*$/i.test(head)) continue;
+    const start = parseInt(rangeMatch[1], 10);
+    const end = parseInt(rangeMatch[2], 10);
     if (!isNaN(start) && !isNaN(end) && start < end && end - start <= 100) {
       return '';
     }
@@ -635,8 +657,12 @@ export function extractEpisodeNumber(text) {
   if (mExplicit) return mExplicit[1].replace(/^0+/, '') || '0';
 
   // 2. Loose patterns like bare numbers: " 46", "~ 46" require a trailing bracket, paren, dot, or end-of-string
-  const m = cleaned.match(/(?:\s+|~)(\d{1,4})(?:\s*v\d+)?(?:\s*\[|\s*\(|\s*\.|\s*$)/i);
-  if (m) return m[1].replace(/^0+/, '') || '0';
+  // Skip period numbers like "Season 2" or "Part 2" when no episode token follows.
+  for (const m of cleaned.matchAll(/(?:\s+|~)(\d{1,4})(?:\s*v\d+)?(?=\s*\[|\s*\(|\s*\.|\s*$)/gi)) {
+    const head = cleaned.slice(0, m.index);
+    if (/\b(?:season|part|cour|act|سيزون)\s*$/i.test(head)) continue;
+    return m[1].replace(/^0+/, '') || '0';
+  }
   return '';
 }
 
@@ -1361,6 +1387,14 @@ export function markReleaseAsKnown(posted, msgKey, keys = [], { season = null } 
 // ---------------------------------------------------------------------------
 
 const ROMAN_SEASON = Object.freeze({ ii: 2, iii: 3, iv: 4, v: 5, vi: 6 });
+const SEASON_WORD_MAP = Object.freeze({
+  ii: 2, iii: 3, iv: 4, v: 5, vi: 6,
+  second: 2, third: 3, fourth: 4, fifth: 5, sixth: 6,
+  two: 2, three: 3, four: 4, five: 5, six: 6,
+});
+const SEASON_ROMAN_BY_NUM = Object.freeze({ 2: 'ii', 3: 'iii', 4: 'iv', 5: 'v', 6: 'vi' });
+const SEASON_ORDINAL_WORD = Object.freeze({ 2: 'second', 3: 'third', 4: 'fourth', 5: 'fifth', 6: 'sixth' });
+const SEASON_CARDINAL_WORD = Object.freeze({ 2: 'two', 3: 'three', 4: 'four', 5: 'five', 6: 'six' });
 const ORDINAL_SUFFIX = Object.freeze({ 1: 'st', 2: 'nd', 3: 'rd' });
 
 export function seasonOfReleaseTitle(title) {
@@ -1371,14 +1405,14 @@ export function seasonOfReleaseTitle(title) {
     /\b(\d{1,2})(?:st|nd|rd|th)\s+season\b/i,
     /\bs(\d{1,2})e\d{1,3}\b/i,
     /\bs(\d{1,2})\b/i,
-    /\bseason\s+(ii|iii|iv|v|vi)\b/i,
-    /\b(ii|iii|iv|v|vi)\s+season\b/i,
+    /\bseason\s+(ii|iii|iv|v|vi|two|three|four|five|six)\b/i,
+    /\b(ii|iii|iv|v|vi|second|third|fourth|fifth|sixth)\s+season\b/i,
   ];
   for (const re of patterns) {
     const m = s.match(re);
     if (!m) continue;
     const raw = m[1];
-    const n = /^\d+$/.test(raw) ? Number(raw) : ROMAN_SEASON[String(raw).toLowerCase()];
+    const n = /^\d+$/.test(raw) ? Number(raw) : (SEASON_WORD_MAP[String(raw).toLowerCase()] ?? ROMAN_SEASON[String(raw).toLowerCase()]);
     if (!Number.isFinite(n)) continue;
     // Season 1 / unmarked keeps today's behaviour (no qualification).
     return n >= 2 ? n : null;
@@ -1387,9 +1421,9 @@ export function seasonOfReleaseTitle(title) {
 }
 
 // Is a stored/candidate key explicitly tied to `season` (>=2)? Accepts the
-// spellings the key generators actually emit: "2nd_season", "season_2",
-// "s02e03"/"s2e03", "s2", ASCII roman numerals, and the condensed no-separator
-// form ("2ndseason"). Kept local — the key generators stay untouched.
+// spellings the key generators actually emit: "2nd_season", "second_season",
+// "season_2", "s02e03"/"s2e03", "s2", ASCII roman numerals, and the condensed
+// no-separator form ("2ndseason"). Kept local — the key generators stay untouched.
 function isSeasonQualifiedKey(key, season) {
   const k = String(key ?? '').toLowerCase();
   if (!k) return false;
@@ -1397,9 +1431,11 @@ function isSeasonQualifiedKey(key, season) {
   if (!Number.isFinite(n) || n < 2) return false;
   const d = String(n);
   const pad = String(n).padStart(2, '0');
-  const roman = ROMAN_SEASON[d] || '';
-  const reSeasonThenN = new RegExp(`season[_\\s-]*(?:0*${d}${roman ? `|${roman}` : ''})(?:[_\\s-]|\\d|$)`);
-  const reNThenSeason = new RegExp(`0*${d}(?:st|nd|rd|th)?[_\\s-]*season`);
+  const roman = SEASON_ROMAN_BY_NUM[d] || '';
+  const ordWord = SEASON_ORDINAL_WORD[d] || '';
+  const cardWord = SEASON_CARDINAL_WORD[d] || '';
+  const reSeasonThenN = new RegExp(`season[_\\s-]*(?:0*${d}${roman ? `|${roman}` : ''}${cardWord ? `|${cardWord}` : ''})(?:[_\\s-]|\\d|$)`);
+  const reNThenSeason = new RegExp(`(?:0*${d}(?:st|nd|rd|th)?${ordWord ? `|${ordWord}` : ''})[_\\s-]*season`);
   const reSxE = new RegExp(`(?:^|[_\\s-])s(?:${d}|${pad})e\\d`);
   const reS = new RegExp(`(?:^|[_\\s-])s(?:0*${d}|${pad})(?:[_\\s-]|$)`);
   return reSeasonThenN.test(k) || reNThenSeason.test(k) || reSxE.test(k) || reS.test(k);

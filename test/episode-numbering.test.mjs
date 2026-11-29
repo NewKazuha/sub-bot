@@ -717,5 +717,75 @@ test('F2b: an Arabic ordinal is an episode only when the title is about an episo
   );
 });
 
+test('Part 2 - 08 defect: extractEpisodeNumber & seasonOfReleaseTitle handle Part 2 - XX and spelled seasons cleanly', () => {
+  const yoz = '[Disney+] Yozakura-san Chi no Daisakusen 2nd Season Part 2 - 08';
+  const dia = '[Crunchyroll] Diamond no Ace: Act II Second Season Part 2 - 08';
+
+  assert.equal(tc.extractEpisodeNumber(yoz), '8');
+  assert.equal(tc.extractEpisodeNumber(dia), '8');
+  assert.equal(tc.extractEpisodeNumber('[Team] Some Anime Cour 2 - 05'), '5');
+  assert.equal(tc.extractEpisodeNumber('[Team] Some Anime P2 - 09'), '9');
+  assert.equal(tc.extractEpisodeNumber('[Disney+] Mission: Yozakura Family Season 2'), '');
+  assert.equal(tc.extractBatchRange(yoz), null);
+  assert.equal(tc.extractBatchRange(dia), null);
+
+  assert.equal(tc.seasonOfReleaseTitle(yoz), 2);
+  assert.equal(tc.seasonOfReleaseTitle(dia), 2);
+  assert.equal(tc.seasonOfReleaseTitle('Show Third Season - 04'), 3);
+  assert.equal(tc.seasonOfReleaseTitle('Show Season Two - 04'), 2);
+
+  // Qualify keys by season for "Second Season" too
+  const diaRes = tc.computeReleaseKeySet(dia, {
+    isOfficial: true,
+    resolved: { romaji: 'Diamond no Ace act II: Second Season', english: 'Ace of the Diamond act II -Second Season-', episodes: 13 },
+  });
+  const diaQualified = tc.qualifyKeysBySeason(diaRes.keys, diaRes.season);
+  assert.ok(diaQualified.some(k => k.includes('second_season')));
+  assert.equal(diaQualified.some(k => k === 'diamond_no_ace_act_2_second_season'), false);
+
+  // Bare keys from older Part 2 episodes must NOT collide with Part 2 - 08
+  const stalePosted = new Set([
+    'yozakura_san_chi_no_daisakusen_2nd_season',
+    'diamond_no_ace_act_2_second_season',
+  ]);
+  const yozRes = tc.computeReleaseKeySet(yoz, { isOfficial: true, resolved: RESOLVED_SHAPE });
+  assert.equal(yozRes.keys.filter(k => stalePosted.has(k)).length, 0);
+  assert.equal(diaRes.keys.filter(k => stalePosted.has(k)).length, 0);
+});
+
+test('Part 2 - 08 unblock: loadPostedIds clears stuck 11561/11562 keys only until ep-08 keys land', () => {
+  const postedPath = path.join(tempDir, 'data', 'posted.json');
+  fs.mkdirSync(path.dirname(postedPath), { recursive: true });
+  try {
+    fs.writeFileSync(postedPath, JSON.stringify([
+      '__retraction_v1_applied__',
+      'tg_-1002084152036_11561',
+      'disney_yozakura_san_chi_no_daisakusen_2nd_season_part_2_08',
+      'tg_-1002084152036_11562',
+      'crunchyroll_diamond_no_ace_act_ii_second_season_part_2_08',
+      'legit_other_key',
+    ]));
+    const firstLoad = tc.loadPostedIds();
+    assert.equal(firstLoad.has('tg_-1002084152036_11561'), false);
+    assert.equal(firstLoad.has('disney_yozakura_san_chi_no_daisakusen_2nd_season_part_2_08'), false);
+    assert.equal(firstLoad.has('tg_-1002084152036_11562'), false);
+    assert.equal(firstLoad.has('crunchyroll_diamond_no_ace_act_ii_second_season_part_2_08'), false);
+    assert.equal(firstLoad.has('legit_other_key'), true);
+
+    fs.writeFileSync(postedPath, JSON.stringify([
+      '__retraction_v1_applied__',
+      'tg_-1002084152036_11561',
+      'official_ep_8_yozakura_san',
+      'tg_-1002084152036_11562',
+      'official_ep_8_diamond_ace',
+    ]));
+    const secondLoad = tc.loadPostedIds();
+    assert.equal(secondLoad.has('tg_-1002084152036_11561'), true);
+    assert.equal(secondLoad.has('tg_-1002084152036_11562'), true);
+  } finally {
+    try { fs.rmSync(postedPath, { force: true }); } catch { }
+  }
+});
+
 
 
