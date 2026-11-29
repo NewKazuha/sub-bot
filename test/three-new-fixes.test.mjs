@@ -509,17 +509,33 @@ test('Erai non-Arabic cooldown bounds entries without .clear()', () => {
   assert.equal(isEraiNonArabicCooldownActive('tg_-1002084152036_11541', baseNow + 60_000), false);
 });
 
-test('getSafeTelegramFileName preserves Tougen Anki arc title and never leaves trailing hyphen on truncation', () => {
+test('getSafeTelegramFileName preserves Tougen Anki arc title, adds ellipsis below 60 chars/bytes, and never leaves trailing hyphen', () => {
   const full = getSafeTelegramFileName('[Crunchyroll] Tougen Anki: Nikko Kegon no Taki-hen - 09', '.ass');
   assert.equal(full, '[Crunchyroll] Tougen Anki Nikko Kegon no Taki-hen - 09.ass');
 
   const ultraLong = getSafeTelegramFileName('[Crunchyroll] Very Long Anime Title With An Extremely Extended Arc-hen - 09', '.ass');
-  assert.ok(ultraLong.length <= 72, ultraLong);
+  assert.ok(ultraLong.length < 60 && Buffer.byteLength(ultraLong, 'utf8') < 60, ultraLong);
   assert.equal(ultraLong.includes('- -'), false, `double hyphen must not appear: ${ultraLong}`);
-  assert.ok(ultraLong.endsWith(' - 09.ass'), ultraLong);
+  assert.ok(ultraLong.includes('... - 09.ass'), ultraLong);
 
-  const exactHyphenCut = getSafeTelegramFileName(`[Crunchyroll] ${'A'.repeat(48)}-hen - 09`, '.ass');
-  assert.equal(exactHyphenCut, `[Crunchyroll] ${'A'.repeat(48)} - 09.ass`);
+  const exactHyphenCut = getSafeTelegramFileName(`[Crunchyroll] ${'A'.repeat(32)}-henx - 09`, '.ass');
+  assert.equal(exactHyphenCut, `[Crunchyroll] ${'A'.repeat(32)}... - 09.ass`);
+
+  const diamond = getSafeTelegramFileName('[Crunchyroll] Diamond no Ace: Act II Second Season Part 2 - 08', '.ass');
+  assert.equal(diamond, '[Crunchyroll] Diamond no Ace Act II Second... - 08.ass');
+  assert.ok(Buffer.byteLength(diamond, 'utf8') < 60, diamond);
+
+  const yozakura = getSafeTelegramFileName('[Disney+] Yozakura-san Chi no Daisakusen 2nd Season Part 2 - 08', '.ass');
+  assert.equal(yozakura, '[Disney+] Yozakura-san Chi no Daisakusen 2nd... - 08.ass');
+  assert.ok(Buffer.byteLength(yozakura, 'utf8') < 60, yozakura);
+
+  const chitose = getSafeTelegramFileName('[Celestial-Dragons] Chitose-kun wa Ramune Bin no Naka Part 2 – 07', '.zip');
+  assert.equal(chitose, '[Celestial-Dragons] Chitose-kun wa Ramune Bin... – 07.zip');
+  assert.ok(chitose.length < 60 && Buffer.byteLength(chitose, 'utf8') < 60, chitose);
+
+  const longPrefixFallback = getSafeTelegramFileName(`[${'Team'.repeat(10)}] ShortTitle - 08`, '.ass');
+  assert.ok(Buffer.byteLength(longPrefixFallback, 'utf8') < 60, longPrefixFallback);
+  assert.ok(longPrefixFallback.endsWith('....ass'), longPrefixFallback);
 
   const ranma = getSafeTelegramFileName('[Netflix] Ranma 1/2 3rd Season - 09', '.ass');
   assert.equal(ranma, '[Netflix] Ranma ½ 3rd Season - 09.ass');

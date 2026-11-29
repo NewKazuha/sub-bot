@@ -2177,12 +2177,38 @@ export function formatCleanCaption(title, isZip = false, isOfficial = false, has
   return clean;
 }
 
-function trimTruncatedTitlePart(text, maxLen) {
-  if (text.length <= maxLen) return text;
-  let sliced = text.slice(0, maxLen);
-  if (/[A-Za-z0-9\p{L}]$/u.test(sliced) && /^[A-Za-z0-9\p{L}]/u.test(text.slice(maxLen))) {
+const TELEGRAM_FILENAME_MAX_LEN = 59;
+const TRUNCATION_ELLIPSIS = '...';
+
+function utf8ByteLen(text) {
+  return Buffer.byteLength(text, 'utf8');
+}
+
+function sliceWithinLimit(text, maxLen, maxBytes = maxLen) {
+  if (maxLen <= 0 || maxBytes <= 0) return '';
+  let out = '';
+  let chars = 0;
+  let bytes = 0;
+  for (const ch of text) {
+    const chBytes = utf8ByteLen(ch);
+    if (chars + 1 > maxLen || bytes + chBytes > maxBytes) break;
+    out += ch;
+    chars += 1;
+    bytes += chBytes;
+  }
+  return out;
+}
+
+function trimTruncatedTitlePart(text, maxLen, maxBytes = maxLen) {
+  if (maxLen <= 0 || maxBytes <= 0) return '';
+  if (text.length <= maxLen && utf8ByteLen(text) <= maxBytes) {
+    return text.replace(/[\s\-–—_.,:;~+]+$/u, '').trim();
+  }
+  let sliced = sliceWithinLimit(text, maxLen, maxBytes);
+  const rest = text.slice(sliced.length);
+  if (/[A-Za-z0-9\p{L}]$/u.test(sliced) && /^[A-Za-z0-9\p{L}]/u.test(rest)) {
     const lastSep = Math.max(sliced.lastIndexOf(' '), sliced.lastIndexOf('-'));
-    if (lastSep >= Math.floor(maxLen * 0.5)) {
+    if (lastSep >= Math.floor(sliced.length * 0.5)) {
       sliced = sliced.slice(0, lastSep);
     }
   }
@@ -2200,24 +2226,38 @@ export function getSafeTelegramFileName(name, ext = '.ass') {
     .replace(/[\p{Extended_Pictographic}\u2600-\u26FF\u2700-\u27BF\u25A0-\u25FF\u{1F1E6}-\u{1F1FF}✦✧★☆✪✵✹✸✷✶◆◇■□▲▼▶◀●○•※⚜〽][\uFE00-\uFE0F\u200D\u{1F3FB}-\u{1F3FF}]*/gu, '')
     .replace(/\s+/g, ' ')
     .trim();
-  const maxBaseLen = 72 - ext.length;
+  // Telegram servers normalize/mangle document filenames (stripping brackets and
+  // replacing spaces/hyphens with underscores) once names exceed ~60-64 chars.
+  // Cap total filename (including extension) below 60 chars/bytes and mark
+  // truncated titles with "...".
+  const maxBaseLen = TELEGRAM_FILENAME_MAX_LEN - ext.length;
+  const maxBaseBytes = TELEGRAM_FILENAME_MAX_LEN - utf8ByteLen(ext);
 
-  if (clean.length > maxBaseLen) {
+  if (clean.length > maxBaseLen || utf8ByteLen(clean) > maxBaseBytes) {
     const prefixMatch = clean.match(/^(\[[^\]]+\]\s*)/);
     const prefix = prefixMatch ? prefixMatch[1] : '';
     const remainder = clean.slice(prefix.length);
 
-    const suffixMatch = remainder.match(/(\s*(?:\[\s*\d+\s*(?:~|-)\s*\d+\s*\]|\(\s*\d+\s*(?:~|-)\s*\d+\s*\)|-\s*\d+.*))$/);
+    const suffixMatch = remainder.match(/(\s*(?:\[\s*\d+\s*(?:~|-|–)\s*\d+\s*\]|\(\s*\d+\s*(?:~|-|–)\s*\d+\s*\)|[-–—]\s*\d+.*))$/);
     const suffix = suffixMatch ? suffixMatch[1] : '';
     const middle = remainder.slice(0, remainder.length - suffix.length);
 
-    const targetMiddleLen = maxBaseLen - prefix.length - suffix.length;
-    if (targetMiddleLen > 5) {
-      const shortenedMiddle = trimTruncatedTitlePart(middle, targetMiddleLen);
-      clean = `${prefix}${shortenedMiddle}${suffix}`;
-    } else {
-      clean = trimTruncatedTitlePart(clean, maxBaseLen);
+    const ellipsisBytes = utf8ByteLen(TRUNCATION_ELLIPSIS);
+    const availMiddleChars = maxBaseLen - prefix.length - suffix.length - TRUNCATION_ELLIPSIS.length;
+    const availMiddleBytes = maxBaseBytes - utf8ByteLen(prefix) - utf8ByteLen(suffix) - ellipsisBytes;
+
+    let shortened = '';
+    if (availMiddleChars > 5 && availMiddleBytes > 5) {
+      const shortenedMiddle = trimTruncatedTitlePart(middle, availMiddleChars, availMiddleBytes);
+      if (shortenedMiddle) {
+        shortened = `${prefix}${shortenedMiddle}${TRUNCATION_ELLIPSIS}${suffix}`;
+      }
     }
+    if (!shortened) {
+      const body = trimTruncatedTitlePart(clean, maxBaseLen - TRUNCATION_ELLIPSIS.length, maxBaseBytes - ellipsisBytes);
+      shortened = body ? `${body}${TRUNCATION_ELLIPSIS}` : sliceWithinLimit(clean, maxBaseLen, maxBaseBytes);
+    }
+    clean = shortened;
   }
 
   return `${clean}${ext}`;
