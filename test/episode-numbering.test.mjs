@@ -415,14 +415,18 @@ test('Chitose live defect: S01E15 and Part 2 - 02 overlap via sequel overflow', 
     },
   };
 
-  // Fansub mode overlap (at least 6 token keys match)
+  // Fansub mode overlap. The 2-word prefix family (`token_ep_2_chitose_kun`)
+  // is intentionally NOT emitted for multi-word titles anymore — it collided
+  // across different anime sharing an opening phrase. The 3-word prefix family
+  // still bridges the two titles.
   const keysA = tc.getReleaseKeys(titleA, true, resolvedChitose);
   const keysB = tc.getReleaseKeys(titleB, false, resolvedChitose);
   const overlapFansub = keysA.filter((k) => keysB.includes(k));
-  assert.ok(overlapFansub.length >= 6, 'S01E15 must intersect with Part 2 - 02 via 15 - 13 = 2 overflow');
+  assert.ok(overlapFansub.length >= 5, 'S01E15 must intersect with Part 2 - 02 via 15 - 13 = 2 overflow');
   // Keys carry a source scope now, so match the family by suffix.
-  assert.ok(overlapFansub.some(k => k.endsWith('token_ep_2_chitose_kun')), 'token_ep_2_chitose_kun must match');
-  assert.ok(overlapFansub.some(k => k.endsWith('token_ep_02_chitose_kun')), 'token_ep_02_chitose_kun must match');
+  assert.ok(overlapFansub.some(k => k.endsWith('token_ep_2_chitose_kun_ramune')), 'token_ep_2_chitose_kun_ramune must match');
+  assert.ok(overlapFansub.some(k => k.endsWith('token_ep_02_chitose_kun_ramune')), 'token_ep_02_chitose_kun_ramune must match');
+  assert.ok(!overlapFansub.some(k => k.endsWith('token_ep_2_chitose_kun')), 'the ambiguous 2-word prefix must not be emitted');
 
   // Official mode overlap (isOfficialPlatformRelease returns true for CR WEB-DL)
   assert.equal(tc.isOfficialPlatformRelease(titleB), true, 'CR WEB-DL must be recognized as official');
@@ -431,7 +435,7 @@ test('Chitose live defect: S01E15 and Part 2 - 02 overlap via sequel overflow', 
   assert.ok(overlapOfficial.length >= 14, 'Official CR WEB-DL must intersect with Part 2 - 02 with >= 14 keys');
   assert.ok(overlapOfficial.some(k => k.endsWith('chitose_kun_wa_ramune_bin_no_naka_part_2_02')), 'exact core title key must match');
   assert.ok(overlapOfficial.some(k => k.endsWith('official_chitose_kun_wa_ramune_bin_no_naka_part_2_02')), 'exact official full title key must match');
-  assert.ok(overlapOfficial.some(k => k.endsWith('official_ep_2_chitose_kun')), 'official_ep_2_chitose_kun must match');
+  assert.ok(overlapOfficial.some(k => k.endsWith('official_ep_2_chitose_kun_ramune')), 'official_ep_2_chitose_kun_ramune must match');
 });
 
 test('scene tag cleaning does not corrupt title words like Prime or Ara', () => {

@@ -1,0 +1,176 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+// Isolation: temp cwd BEFORE importing src modules so data/posted.json and
+// data/title-map.json in the repo are never touched by this test file.
+const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prefix2-collision-'));
+process.chdir(tempDir);
+
+const {
+  getReleaseKeys,
+  computeReleaseKeySet,
+  isReleaseAlreadyPosted,
+} = await import('../src/telegram-client.mjs');
+
+// ---------------------------------------------------------------------------
+// The production incident (2026-12-02): "Sekai Saikyou no Majo, Hajimemashita"
+// episode 09 was silently skipped because the 2-word prefix family
+// (`token_ep_9_sekai_saikyou` / `official_ep_9_sekai_saikyou`) generated from
+// the DIFFERENT anime "Sekai Saikyou no Kouei Meikyuukoku no Shinjin
+// Tansakusha" matched. The 2-word prefix is now emitted only for titles that
+// have exactly two significant words.
+// ---------------------------------------------------------------------------
+
+const majoTitle = (ep) => `[Crunchyroll] Sekai Saikyou no Majo, Hajimemashita - ${String(ep).padStart(2, '0')}`;
+const koueiTitle = (ep) => `[Crunchyroll] Sekai Saikyou no Kouei Meikyuukoku no Shinjin Tansakusha - ${String(ep).padStart(2, '0')}`;
+
+// Real AniList identity of the show (data/title-map.json, id 211778).
+const MAJO_RESOLVED = {
+  id: 211778,
+  romaji: 'Sekai Saikyou no Majo, Hajimemashita',
+  english: "The World's Strongest Witch",
+  synonyms: ['Sekamajo', '世界最強の魔女、始めました'],
+};
+
+function keysFor(title, resolved = null) {
+  return computeReleaseKeySet(title, { isOfficial: true, resolved }).keys;
+}
+
+// The keys stored in data/posted.json for Kouei episodes 09-12 since
+// 2026-11-09 (2-word prefix family + the show's own specific families).
+function koueiStoredKeys(ep) {
+  const n = String(ep);
+  const pad = String(ep).padStart(2, '0');
+  return [
+    `token_ep_${n}_sekai_saikyou`,
+    `official_ep_${n}_sekai_saikyou`,
+    `token_ep_${pad}_sekai_saikyou`,
+    `official_ep_${pad}_sekai_saikyou`,
+    `token_ep_${n}_sekai_saikyou_kouei`,
+    `token_ep_${n}_sekai_saikyou_kouei_meikyuukoku`,
+    `official_ep_${n}_sekai_saikyou_kouei`,
+    `official_ep_${n}_sekai_saikyou_kouei_meikyuukoku`,
+    `official_ep_${n}_sekai_saikyou_no_kou`,
+    `canon_sekai_saikyou_kouei_ep_${n}`,
+    `official_sekai_saikyou_kouei_ep_${n}`,
+    `sekai_saikyou_no_kouei_meikyuukoku_no_shinjin_tansakusha_${pad}`,
+    `crunchyroll_sekai_saikyou_no_kouei_meikyuukoku_no_shinjin_tansakusha_${pad}`,
+  ];
+}
+
+test('Kouei 09-12 keys no longer suppress Majo 09-12 (resolved=null)', () => {
+  for (const ep of [9, 10, 11, 12]) {
+    const posted = new Set(koueiStoredKeys(ep));
+    const keys = keysFor(majoTitle(ep), null);
+
+    assert.equal(
+      isReleaseAlreadyPosted(posted, keys),
+      false,
+      `Majo ${ep} must not be suppressed by Kouei's stored keys`,
+    );
+    // The colliding 2-word family must not be generated at all.
+    assert.ok(!keys.includes(`token_ep_${ep}_sekai_saikyou`), `no token_ep_${ep}_sekai_saikyou`);
+    assert.ok(!keys.includes(`official_ep_${ep}_sekai_saikyou`), `no official_ep_${ep}_sekai_saikyou`);
+    assert.ok(!keys.includes(`token_ep_${String(ep).padStart(2, '0')}_sekai_saikyou`), `no padded token key for ep ${ep}`);
+    // The 3-word family that legitimately bridges short/long titles stays.
+    assert.ok(keys.includes(`token_ep_${ep}_sekai_saikyou_majo`), `token_ep_${ep}_sekai_saikyou_majo must remain`);
+  }
+});
+
+test("Kouei 09-12 keys no longer suppress Majo 09-12 with the real AniList identity (English title The World's Strongest Witch)", () => {
+  for (const ep of [9, 10, 11, 12]) {
+    const posted = new Set(koueiStoredKeys(ep));
+    const keys = keysFor(majoTitle(ep), MAJO_RESOLVED);
+
+    assert.equal(
+      isReleaseAlreadyPosted(posted, keys),
+      false,
+      `Majo ${ep} must not be suppressed when resolved to AniList 211778`,
+    );
+    // The English-title variant must not fall back to a 2-word prefix either.
+    assert.ok(!keys.includes(`token_ep_${ep}_world_s`), `no token_ep_${ep}_world_s`);
+    assert.ok(!keys.includes(`official_ep_${ep}_world_s`), `no official_ep_${ep}_world_s`);
+    assert.ok(!keys.includes(`token_ep_${String(ep).padStart(2, '0')}_world_s`), `no padded English 2-word token key for ep ${ep}`);
+  }
+});
+
+test('reverse direction: Majo keys do not suppress Kouei', () => {
+  for (const ep of [9, 10, 11, 12]) {
+    const posted = new Set(keysFor(majoTitle(ep), MAJO_RESOLVED));
+    const keys = keysFor(koueiTitle(ep), null);
+
+    assert.equal(
+      isReleaseAlreadyPosted(posted, keys),
+      false,
+      `Kouei ${ep} must not be suppressed by Majo's stored keys`,
+    );
+  }
+});
+
+test('re-arrival of the same episode from the same show stays suppressed', () => {
+  for (const ep of [9, 10, 11, 12]) {
+    const posted = new Set(keysFor(majoTitle(ep), MAJO_RESOLVED));
+    const candidate = keysFor(majoTitle(ep), MAJO_RESOLVED);
+
+    assert.equal(
+      isReleaseAlreadyPosted(posted, candidate),
+      true,
+      `Majo ${ep} re-arrival must stay suppressed`,
+    );
+  }
+});
+
+test('a new-code candidate is still suppressed by OLD stored keys (including the old 2-word prefix)', () => {
+  // Episode 08 was published before the fix, so the stored state contains the
+  // old 2-word prefix keys. The new candidate no longer emits them, but must
+  // still be recognised through the remaining families.
+  const oldStored = new Set(keysFor(majoTitle(8), null));
+  for (const legacy of [
+    'token_ep_8_sekai_saikyou',
+    'official_ep_8_sekai_saikyou',
+    'token_ep_08_sekai_saikyou',
+    'official_ep_08_sekai_saikyou',
+  ]) {
+    oldStored.add(legacy);
+  }
+
+  const candidate = keysFor(majoTitle(8), null);
+  assert.ok(!candidate.includes('token_ep_8_sekai_saikyou'), 'new candidate must not emit the 2-word prefix');
+  assert.equal(
+    isReleaseAlreadyPosted(oldStored, candidate),
+    true,
+    'new candidate must still be suppressed by the old stored keys',
+  );
+});
+
+test('Tsuihou Sareta Tensei Juukishi / Tsuihou Sareta Cheat Fuyo Majutsushi do not collide via prefix2', () => {
+  const juukishi = '[Crunchyroll] Tsuihou Sareta Tensei Juukishi wa Game Chishiki de Musou Suru - 05';
+  const majutsushi = '[Crunchyroll] Tsuihou Sareta Cheat Fuyo Majutsushi wa Kimama na Second Life wo Ouka Suru - 05';
+
+  const a = keysFor(juukishi);
+  const b = keysFor(majutsushi);
+
+  for (const keys of [a, b]) {
+    assert.ok(!keys.includes('token_ep_5_tsuihou_sareta'), 'no 2-word token prefix for a 3+ word title');
+    assert.ok(!keys.includes('official_ep_5_tsuihou_sareta'), 'no 2-word official prefix for a 3+ word title');
+  }
+
+  assert.equal(isReleaseAlreadyPosted(new Set(a), b), false, 'Juukishi must not suppress Majutsushi');
+  assert.equal(isReleaseAlreadyPosted(new Set(b), a), false, 'Majutsushi must not suppress Juukishi');
+});
+
+test('two-word titles keep the previous prefix2 bridge', () => {
+  const solo = getReleaseKeys('[SubsPlease] Solo Leveling - 02', false);
+  assert.ok(solo.includes('token_ep_2_solo_leveling'), 'token_ep_2_solo_leveling must remain');
+  assert.ok(solo.includes('token_ep_02_solo_leveling'), 'token_ep_02_solo_leveling must remain');
+  assert.ok(solo.includes('token_ep_2_solo_leveling_02'), 'the pre-existing prefix3 form must be unchanged');
+
+  const soloOfficial = getReleaseKeys('[SubsPlease] Solo Leveling - 02', true);
+  assert.ok(soloOfficial.includes('official_ep_2_solo_leveling'), 'official_ep_2_solo_leveling must remain');
+
+  const chitose = getReleaseKeys('[SubsPlease] Chitose-kun - 02', false);
+  assert.ok(chitose.includes('token_ep_2_chitose_kun'), 'token_ep_2_chitose_kun must remain');
+});

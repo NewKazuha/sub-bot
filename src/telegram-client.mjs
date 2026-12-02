@@ -955,21 +955,40 @@ export function getReleaseKeys(title, isOfficial = false, resolved = null) {
     }
   }
 
-  // Generate prefix token keys from core anime words to bridge novel titles and short titles
+  // Generate prefix token keys from core anime words to bridge novel titles and short titles.
+  //
+  // The 2-word prefix is emitted ONLY when the title has exactly two significant
+  // words. For longer titles the first two words are not distinctive enough and
+  // collide across DIFFERENT anime that share an opening phrase — e.g.
+  // "Sekai Saikyou no Majo, Hajimemashita" and "Sekai Saikyou no Kouei
+  // Meikyuukoku no Shinjin Tansakusha" both produced `token_ep_9_sekai_saikyou`
+  // and `official_ep_9_sekai_saikyou`, so the second show's episode 09 was
+  // silently suppressed as "already posted". The 3-word (and 4-word) prefixes
+  // already bridge short and long titles, so the 2-word family adds no coverage
+  // for multi-word titles — only collision risk.
   if (coreKey && epNum) {
     const words = coreKey.split('_').filter(w => w && w !== epNum && !/^(?:season|s\d+|2nd|3rd|4th|part|the|and|no|wa|ga|to|de|ni|mo|na|202\d)$/i.test(w));
     if (words.length >= 2) {
-      const prefix2 = words.slice(0, 2).join('_');
+      // Count the title's OWN significant words: drop a TRAILING episode token
+      // (padded or not), otherwise "Solo Leveling - 02" looks like a three-word
+      // title (coreKey `solo_leveling_02`, epNum `2`) and would lose its prefix2.
+      const coreWords = coreKey.split('_').filter(w => w && !/^(?:season|s\d+|2nd|3rd|4th|part|the|and|no|wa|ga|to|de|ni|mo|na|202\d)$/i.test(w));
+      const lastCoreWord = coreWords[coreWords.length - 1];
+      const hasTrailingEpisode = Boolean(lastCoreWord)
+        && /^\d{1,4}$/.test(lastCoreWord)
+        && Number(lastCoreWord) === Number(epNum);
+      const titleWordCount = coreWords.length - (hasTrailingEpisode ? 1 : 0);
+      const prefix2 = titleWordCount === 2 ? coreWords.slice(0, 2).join('_') : null;
       const prefix3 = words.slice(0, 3).join('_');
       const prefix4 = words.slice(0, 4).join('_');
       for (const ev of getEpKeyVariants(epNum)) {
-        keys.push(`token_ep_${ev}_${prefix2}`);
-        keys.push(`token_ep_${ev}_${prefix3}`);
-        keys.push(`token_ep_${ev}_${prefix4}`);
+        if (prefix2) keys.push(`token_ep_${ev}_${prefix2}`);
+        if (prefix3) keys.push(`token_ep_${ev}_${prefix3}`);
+        if (prefix4) keys.push(`token_ep_${ev}_${prefix4}`);
         if (isOfficial) {
-          keys.push(`official_ep_${ev}_${prefix2}`);
-          keys.push(`official_ep_${ev}_${prefix3}`);
-          keys.push(`official_ep_${ev}_${prefix4}`);
+          if (prefix2) keys.push(`official_ep_${ev}_${prefix2}`);
+          if (prefix3) keys.push(`official_ep_${ev}_${prefix3}`);
+          if (prefix4) keys.push(`official_ep_${ev}_${prefix4}`);
         }
       }
     }
