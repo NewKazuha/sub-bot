@@ -174,3 +174,95 @@ test('two-word titles keep the previous prefix2 bridge', () => {
   const chitose = getReleaseKeys('[SubsPlease] Chitose-kun - 02', false);
   assert.ok(chitose.includes('token_ep_2_chitose_kun'), 'token_ep_2_chitose_kun must remain');
 });
+
+// ---------------------------------------------------------------------------
+// Trailing episode markers: E02 / EP02 / E 02 / EP 02 / S1 E02
+//
+// The word count must strip these markers too, otherwise a two-word title
+// looks like a three-word title (coreKey `solo_leveling_e02`) and silently
+// loses the prefix2 bridge — which re-opens duplicates between "- 02" and
+// "E02" releases of the same episode.
+// ---------------------------------------------------------------------------
+
+const MARKER_FORMS = ['E02', 'EP02', 'E 02', 'EP 02', 'S1 E02'];
+
+test('E/EP trailing markers keep prefix2 for token and official keys (padded + unpadded)', () => {
+  for (const form of MARKER_FORMS) {
+    const title = `[SubsPlease] Solo Leveling ${form}`;
+
+    const fansubKeys = getReleaseKeys(title, false);
+    for (const ev of ['2', '02']) {
+      assert.ok(
+        fansubKeys.includes(`token_ep_${ev}_solo_leveling`),
+        `${form}: token_ep_${ev}_solo_leveling must be emitted`,
+      );
+    }
+
+    const officialKeys = getReleaseKeys(title, true);
+    for (const ev of ['2', '02']) {
+      assert.ok(
+        officialKeys.includes(`token_ep_${ev}_solo_leveling`),
+        `${form}: token_ep_${ev}_solo_leveling must be emitted in official mode`,
+      );
+      assert.ok(
+        officialKeys.includes(`official_ep_${ev}_solo_leveling`),
+        `${form}: official_ep_${ev}_solo_leveling must be emitted in official mode`,
+      );
+    }
+  }
+});
+
+test('"- 02" and every E/EP marker form deduplicate against each other', () => {
+  const canonical = '[SubsPlease] Solo Leveling - 02';
+
+  for (const form of MARKER_FORMS) {
+    const variant = `[SubsPlease] Solo Leveling ${form}`;
+
+    // Official path (the Erai/Crunchyroll production path).
+    const canonicalOfficial = new Set(getReleaseKeys(canonical, true));
+    const variantOfficial = getReleaseKeys(variant, true);
+    assert.equal(
+      isReleaseAlreadyPosted(canonicalOfficial, variantOfficial),
+      true,
+      `${form}: canonical "- 02" keys must suppress the marker variant`,
+    );
+    assert.equal(
+      isReleaseAlreadyPosted(new Set(variantOfficial), getReleaseKeys(canonical, true)),
+      true,
+      `${form}: marker-variant keys must suppress the canonical "- 02" release`,
+    );
+
+    // Fansub path (token family only, no official_* keys).
+    const canonicalFansub = new Set(getReleaseKeys(canonical, false));
+    const variantFansub = getReleaseKeys(variant, false);
+    assert.equal(
+      isReleaseAlreadyPosted(canonicalFansub, variantFansub),
+      true,
+      `${form}: fansub "- 02" keys must suppress the marker variant`,
+    );
+  }
+});
+
+test('S01E02 (already normalized to "_02") keeps prefix2 as well', () => {
+  const keys = getReleaseKeys('[SubsPlease] Solo Leveling S01E02', false);
+  assert.ok(keys.includes('token_ep_2_solo_leveling'));
+  assert.ok(keys.includes('token_ep_02_solo_leveling'));
+});
+
+test('a title word "E" is not mistaken for an episode marker ("Level E - 02")', () => {
+  const dashed = getReleaseKeys('[SubsPlease] Level E - 02', false);
+  assert.ok(dashed.includes('token_ep_2_level_e'), 'Level E - 02 must keep the title word E');
+  assert.ok(dashed.includes('token_ep_02_level_e'));
+
+  const marked = getReleaseKeys('[SubsPlease] Level E E02', false);
+  assert.ok(marked.includes('token_ep_2_level_e'), 'Level E E02 must keep the title word E');
+});
+
+test('E/EP marker forms do not resurrect the Majo 2-word prefix', () => {
+  for (const form of ['E09', 'EP09', 'E 09', 'EP 09', 'S1 E09']) {
+    const keys = getReleaseKeys(`[Crunchyroll] Sekai Saikyou no Majo, Hajimemashita ${form}`, true);
+    assert.ok(!keys.includes('token_ep_9_sekai_saikyou'), `${form}: no 2-word prefix`);
+    assert.ok(!keys.includes('official_ep_9_sekai_saikyou'), `${form}: no 2-word official prefix`);
+    assert.ok(keys.includes('token_ep_9_sekai_saikyou_majo'), `${form}: prefix3 must remain`);
+  }
+});

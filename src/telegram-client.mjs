@@ -969,16 +969,25 @@ export function getReleaseKeys(title, isOfficial = false, resolved = null) {
   if (coreKey && epNum) {
     const words = coreKey.split('_').filter(w => w && w !== epNum && !/^(?:season|s\d+|2nd|3rd|4th|part|the|and|no|wa|ga|to|de|ni|mo|na|202\d)$/i.test(w));
     if (words.length >= 2) {
-      // Count the title's OWN significant words: drop a TRAILING episode token
-      // (padded or not), otherwise "Solo Leveling - 02" looks like a three-word
-      // title (coreKey `solo_leveling_02`, epNum `2`) and would lose its prefix2.
-      const coreWords = coreKey.split('_').filter(w => w && !/^(?:season|s\d+|2nd|3rd|4th|part|the|and|no|wa|ga|to|de|ni|mo|na|202\d)$/i.test(w));
-      const lastCoreWord = coreWords[coreWords.length - 1];
-      const hasTrailingEpisode = Boolean(lastCoreWord)
-        && /^\d{1,4}$/.test(lastCoreWord)
-        && Number(lastCoreWord) === Number(epNum);
-      const titleWordCount = coreWords.length - (hasTrailingEpisode ? 1 : 0);
-      const prefix2 = titleWordCount === 2 ? coreWords.slice(0, 2).join('_') : null;
+      // Count the title's OWN significant words: strip a TRAILING episode
+      // marker before counting. Supported forms: "02", "E02", "EP02", "E 02",
+      // "EP 02", "S1 E02" (and the already-normalized "S01E02" -> "_02").
+      // Without this, "Solo Leveling E02" looks like a three-word title
+      // (coreKey `solo_leveling_e02`) and loses its prefix2 bridge.
+      const epValue = Number(epNum);
+      // The E/EP marker is only trusted when the RAW title really ends with it:
+      // "Level E - 02" must keep its title word "E".
+      const rawHasMarkerEpisode = new RegExp(
+        `(?:^|[\\s:_.-])(?:s\\d{1,2}[\\s_]*)?(?:e|ep)[\\s_]*0*${epValue}$`,
+        'i',
+      ).test(String(title).trim());
+      const markerStripRe = new RegExp(`(?:_s\\d{1,2})?_(?:e|ep)_?0*${epValue}$`, 'i');
+      const digitStripRe = new RegExp(`_0*${epValue}$`);
+      const titleCore = (rawHasMarkerEpisode && markerStripRe.test(coreKey))
+        ? coreKey.replace(markerStripRe, '')
+        : coreKey.replace(digitStripRe, '');
+      const titleWords = titleCore.split('_').filter(w => w && !/^(?:season|s\d+|2nd|3rd|4th|part|the|and|no|wa|ga|to|de|ni|mo|na|202\d)$/i.test(w));
+      const prefix2 = titleWords.length === 2 ? titleWords.join('_') : null;
       const prefix3 = words.slice(0, 3).join('_');
       const prefix4 = words.slice(0, 4).join('_');
       for (const ev of getEpKeyVariants(epNum)) {
