@@ -13,6 +13,8 @@ const {
   getReleaseKeys,
   computeReleaseKeySet,
   isReleaseAlreadyPosted,
+  isReleaseAlreadyPostedOrDispatched,
+  seasonOfReleaseTitle,
   stripTrailingEpisodeMarker,
 } = await import('../src/telegram-client.mjs');
 
@@ -343,5 +345,114 @@ test('season-marked works keep season isolation (no season-less prefix2)', () =>
   for (const title of ['[SubsPlease] Solo Leveling S1E02', '[SubsPlease] Solo Leveling S1EP02']) {
     const keys = getReleaseKeys(title, true);
     assert.ok(keys.includes('token_ep_2_solo_leveling'), `${title}: season 1 keeps prefix2`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Release extensions are stripped by the SAME artifact normalizer the episode
+// parser uses (.ass/.srt/.zip/.rar/.7z). Without it the work title keeps
+// "e02.ass" and the prefix2 bridge disappears.
+// ---------------------------------------------------------------------------
+
+const EXTENSION_FORMS = ['E02.ass', 'S1E02.ass', 'Episode 02.zip'];
+
+test('release extensions are stripped from the work title', () => {
+  for (const form of EXTENSION_FORMS) {
+    assert.equal(
+      stripTrailingEpisodeMarker(`[SubsPlease] Solo Leveling ${form}`),
+      '[SubsPlease] Solo Leveling',
+      `${form}: extension + marker must be stripped`,
+    );
+  }
+});
+
+test('release extensions keep token/official prefix2 (padded + unpadded)', () => {
+  for (const form of EXTENSION_FORMS) {
+    const title = `[SubsPlease] Solo Leveling ${form}`;
+    const fansubKeys = getReleaseKeys(title, false);
+    const officialKeys = getReleaseKeys(title, true);
+
+    for (const ev of ['2', '02']) {
+      assert.ok(fansubKeys.includes(`token_ep_${ev}_solo_leveling`), `${form}: fansub token_ep_${ev}`);
+      assert.ok(officialKeys.includes(`token_ep_${ev}_solo_leveling`), `${form}: official token_ep_${ev}`);
+      assert.ok(officialKeys.includes(`official_ep_${ev}_solo_leveling`), `${form}: official_ep_${ev}`);
+    }
+  }
+});
+
+test('release extensions dedupe against "- 02" both ways (fansub + official)', () => {
+  const canonical = '[SubsPlease] Solo Leveling - 02';
+
+  for (const form of EXTENSION_FORMS) {
+    const title = `[SubsPlease] Solo Leveling ${form}`;
+
+    for (const isOfficial of [false, true]) {
+      const mode = isOfficial ? 'official' : 'fansub';
+      const canonicalKeys = getReleaseKeys(canonical, isOfficial);
+      const variantKeys = getReleaseKeys(title, isOfficial);
+
+      assert.equal(
+        isReleaseAlreadyPosted(new Set(canonicalKeys), variantKeys),
+        true,
+        `${form} (${mode}): "- 02" must suppress the variant`,
+      );
+      assert.equal(
+        isReleaseAlreadyPosted(new Set(variantKeys), canonicalKeys),
+        true,
+        `${form} (${mode}): the variant must suppress "- 02"`,
+      );
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Season derivation comes from the SAME EPISODE_SEASON_RE match the parser and
+// the stripper use — no independent guard regex. S2Episode02/S02Episode02 must
+// therefore be season 2: no season-less prefix2, no suppression by season 1,
+// and their own self-dedup intact.
+// ---------------------------------------------------------------------------
+
+const SEASON2_FORMS = ['S2Episode02', 'S02Episode02'];
+
+test('S2Episode02 / S02Episode02 are season 2 and emit no season-less prefix2', () => {
+  for (const form of SEASON2_FORMS) {
+    const title = `[SubsPlease] Solo Leveling ${form}`;
+    assert.equal(seasonOfReleaseTitle(title), 2, `${form}: season must be 2`);
+
+    const keys = getReleaseKeys(title, true);
+    assert.ok(!keys.includes('token_ep_2_solo_leveling'), `${form}: no token prefix2`);
+    assert.ok(!keys.includes('official_ep_2_solo_leveling'), `${form}: no official prefix2`);
+  }
+});
+
+test('S2Episode02 / S02Episode02 are not blocked by season 1 and still self-dedupe', () => {
+  const season1Keys = new Set(getReleaseKeys('[SubsPlease] Solo Leveling - 02', true));
+
+  for (const form of SEASON2_FORMS) {
+    const title = `[SubsPlease] Solo Leveling ${form}`;
+    const candidateKeys = getReleaseKeys(title, true);
+    const season = seasonOfReleaseTitle(title);
+
+    assert.equal(
+      isReleaseAlreadyPostedOrDispatched(season1Keys, candidateKeys, { season }),
+      false,
+      `${form}: season-1 keys must NOT block the season-2 release`,
+    );
+    assert.equal(
+      isReleaseAlreadyPostedOrDispatched(new Set(candidateKeys), candidateKeys, { season }),
+      true,
+      `${form}: self-dedup must stay correct`,
+    );
+  }
+});
+
+test('season-1 Episode forms keep prefix2 and stay unmarked', () => {
+  for (const form of ['S1Episode02', 'S01Episode02', 'S1E02', 'S1EP02']) {
+    const title = `[SubsPlease] Solo Leveling ${form}`;
+    assert.equal(seasonOfReleaseTitle(title), null, `${form}: season 1 is unmarked`);
+    assert.ok(
+      getReleaseKeys(title, true).includes('token_ep_2_solo_leveling'),
+      `${form}: season 1 keeps prefix2`,
+    );
   }
 });

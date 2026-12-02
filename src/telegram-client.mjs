@@ -647,9 +647,13 @@ const EPISODE_TAIL_RE = new RegExp(
 
 const QUALITY_TOKEN_SRC = '(?:1080p|720p|480p|2160p|4k|bd|web-?dl|bdrip|hevc|h264|x264|x265|aac)';
 
+// Release artifacts ignored by BOTH the episode parser and the work-title
+// stripper: font tags and archive/subtitle extensions.
+const RELEASE_ARTIFACT_RE = /\[\+fonts?\]|\.(?:ass|srt|zip|rar|7z)/gi;
+
 function stripTrailingQualityTags(text) {
   return String(text ?? '')
-    .replace(/\[\+fonts?\]/gi, ' ')
+    .replace(RELEASE_ARTIFACT_RE, ' ')
     .replace(new RegExp(`\\[\\s*${QUALITY_TOKEN_SRC}\\s*\\]`, 'gi'), ' ')
     .replace(new RegExp(`\\b${QUALITY_TOKEN_SRC}\\b`, 'gi'), ' ')
     .replace(/\s+/g, ' ')
@@ -673,7 +677,7 @@ export function stripTrailingEpisodeMarker(title) {
 
 export function extractEpisodeNumber(text) {
   if (!text) return '';
-  const cleaned = text.replace(/\[\+fonts?\]|\.ass|\.srt|\.zip|\.rar|\.7z/gi, '');
+  const cleaned = text.replace(RELEASE_ARTIFACT_RE, '');
 
   // Range matching: "01-12", "01~03", "01 to 12" -> ranges are batches, not single episodes
   // But skip period markers like "S01 - 02", "Season 2 - 08", "Part 2 - 08", "Cour 2 - 08", "P2 - 08"
@@ -1028,10 +1032,9 @@ export function getReleaseKeys(title, isOfficial = false, resolved = null) {
       const titleWords = workCore.split('_').filter(w => w && !/^(?:season|s\d+|2nd|3rd|4th|part|the|and|no|wa|ga|to|de|ni|mo|na|202\d)$/i.test(w));
       // Season isolation: a season-marked work must not emit the season-less
       // 2-word prefix — it would bridge seasons in the unqualified direction.
-      // seasonOfReleaseTitle covers "Season 2"/"S2E02"; the coreKey pattern also
-      // covers the glued "S2EP02" spelling the parser accepts.
-      const seasonMarked = seasonOfReleaseTitle(title) != null
-        || /(?:^|_)s(?:0?[2-9]|[12]\d)[_\s-]*(?:e|ep)[_\s-]*\d/i.test(coreKey);
+      // seasonOfReleaseTitle derives the season from the SAME shared
+      // EPISODE_SEASON_RE match (S2E02 / S2EP02 / S2Episode02 / S02Episode02).
+      const seasonMarked = seasonOfReleaseTitle(title) != null;
       const prefix2 = (!seasonMarked && titleWords.length === 2) ? titleWords.join('_') : null;
       const prefix3 = words.slice(0, 3).join('_');
       const prefix4 = words.slice(0, 4).join('_');
@@ -1473,10 +1476,18 @@ const ORDINAL_SUFFIX = Object.freeze({ 1: 'st', 2: 'nd', 3: 'rd' });
 export function seasonOfReleaseTitle(title) {
   const s = String(title ?? '');
   if (!s) return null;
+
+  // Shared season+episode grammar — the SAME match the episode parser and the
+  // work-title stripper use: S2E02, S2EP02, S2Episode02, S02Episode02.
+  const se = s.match(EPISODE_SEASON_RE);
+  if (se) {
+    const n = parseInt(se[1], 10);
+    if (Number.isFinite(n)) return n >= 2 ? n : null;
+  }
+
   const patterns = [
     /\b(?:season|سيزون)\s*(\d{1,2})\b/i,
     /\b(\d{1,2})(?:st|nd|rd|th)\s+season\b/i,
-    /\bs(\d{1,2})e\d{1,3}\b/i,
     /\bs(\d{1,2})\b/i,
     /\bseason\s+(ii|iii|iv|v|vi|two|three|four|five|six)\b/i,
     /\b(ii|iii|iv|v|vi|second|third|fourth|fifth|sixth)\s+season\b/i,
@@ -1509,7 +1520,7 @@ function isSeasonQualifiedKey(key, season) {
   const cardWord = SEASON_CARDINAL_WORD[d] || '';
   const reSeasonThenN = new RegExp(`season[_\\s-]*(?:0*${d}${roman ? `|${roman}` : ''}${cardWord ? `|${cardWord}` : ''})(?:[_\\s-]|\\d|$)`);
   const reNThenSeason = new RegExp(`(?:0*${d}(?:st|nd|rd|th)?${ordWord ? `|${ordWord}` : ''})[_\\s-]*season`);
-  const reSxE = new RegExp(`(?:^|[_\\s-])s(?:${d}|${pad})e\\d`);
+  const reSxE = new RegExp(`(?:^|[_\\s-])s(?:${d}|${pad})(?:episode|ep|e)[_\\s-]*\\d`);
   const reS = new RegExp(`(?:^|[_\\s-])s(?:0*${d}|${pad})(?:[_\\s-]|$)`);
   return reSeasonThenN.test(k) || reNThenSeason.test(k) || reSxE.test(k) || reS.test(k);
 }
