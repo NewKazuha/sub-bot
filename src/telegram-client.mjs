@@ -620,6 +620,57 @@ export function handleCloudCapRefusal(e, { kind, url, label }) {
   console.warn(`   ⚠️ ${label} REFUSED (${e.code}): ${logSafe(e.message)} — cooldown ${Math.round(CLOUD_CAP_LIMITS.CAP_COOLDOWN_MS / 60000)} min`);
 }
 
+// ---------------------------------------------------------------------------
+// Episode-token grammar — SHARED by extractEpisodeNumber (which scans the
+// token anywhere in the release title) and stripTrailingEpisodeMarker (which
+// anchors the same token at the end of the title). One grammar instead of a
+// bespoke regex per spelling:
+//
+//   S1E02 | S1EP02 | S1 E02 | S1 EP 02   -> season + episode
+//   Episode 02 | EP02 | E02 | E 02 | #02 -> explicit marker
+//   " - 02"                              -> dash form
+//   " 02"                                -> bare form
+//
+// Quality/codec tokens are ignored by both the core-key normalizer and the
+// work-title stripper (shared QUALITY_TOKEN_SRC).
+// ---------------------------------------------------------------------------
+const EPISODE_SEASON_TOKEN_SRC = '(\\d{1,2})\\s*E(?:P|pisode)?\\s*(\\d{1,4})';
+const EPISODE_EXPLICIT_TOKEN_SRC = '(?:\\s+-\\s*|\\bep(?:isode)?\\s*|\\be\\s*|#\\s*|الحلقة\\s*|حلقة\\s*)(\\d{1,4})(?:\\s*v\\d+)?';
+const EPISODE_BARE_TOKEN_SRC = '(?:\\s+|~)(\\d{1,4})(?:\\s*v\\d+)?';
+
+const EPISODE_SEASON_RE = new RegExp(`\\bS${EPISODE_SEASON_TOKEN_SRC}\\b`, 'i');
+const EPISODE_EXPLICIT_RE = new RegExp(`${EPISODE_EXPLICIT_TOKEN_SRC}\\b`, 'i');
+const EPISODE_TAIL_RE = new RegExp(
+  `(?:\\bS${EPISODE_SEASON_TOKEN_SRC}|${EPISODE_EXPLICIT_TOKEN_SRC}|${EPISODE_BARE_TOKEN_SRC})\\s*$`,
+  'i',
+);
+
+const QUALITY_TOKEN_SRC = '(?:1080p|720p|480p|2160p|4k|bd|web-?dl|bdrip|hevc|h264|x264|x265|aac)';
+
+function stripTrailingQualityTags(text) {
+  return String(text ?? '')
+    .replace(/\[\+fonts?\]/gi, ' ')
+    .replace(new RegExp(`\\[\\s*${QUALITY_TOKEN_SRC}\\s*\\]`, 'gi'), ' ')
+    .replace(new RegExp(`\\b${QUALITY_TOKEN_SRC}\\b`, 'gi'), ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Remove a TRAILING episode marker (and any trailing quality/font tags) from a
+ * release title, using the SAME token grammar as extractEpisodeNumber.
+ * Returns the work title:
+ *   "[SubsPlease] Solo Leveling S1EP02 [1080p]" -> "Solo Leveling"
+ *   "[SubsPlease] Solo Leveling Episode 02"     -> "Solo Leveling"
+ *   "[SubsPlease] Level E - 02"                 -> "Level E"
+ */
+export function stripTrailingEpisodeMarker(title) {
+  const cleaned = stripTrailingQualityTags(title);
+  if (!cleaned) return '';
+  const m = cleaned.match(EPISODE_TAIL_RE);
+  return m ? cleaned.slice(0, m.index).trim() : cleaned;
+}
+
 export function extractEpisodeNumber(text) {
   if (!text) return '';
   const cleaned = text.replace(/\[\+fonts?\]|\.ass|\.srt|\.zip|\.rar|\.7z/gi, '');
@@ -637,7 +688,7 @@ export function extractEpisodeNumber(text) {
   }
 
   // Parse SxxEyy / Sxx EPyy / Sxx Episode yy (e.g. S01E15, S1 E07, S01EP15)
-  const se = cleaned.match(/\bS(\d{1,2})\s*E(?:P|pisode)?\s*(\d{1,4})\b/i);
+  const se = cleaned.match(EPISODE_SEASON_RE);
   if (se) {
     const n = parseInt(se[2], 10);
     if (!isNaN(n) && n > 0) return String(n);
@@ -653,7 +704,7 @@ export function extractEpisodeNumber(text) {
   }
 
   // 1. Explicit dash or episode prefixes: " - 46", " - 02", " ep 04", " episode 12", " e04", " #46", "الحلقة 07", "حلقة 7"
-  const mExplicit = cleaned.match(/(?:\s+-\s*|\bep(?:isode)?\s*|\be\s*|#\s*|الحلقة\s*|حلقة\s*)(\d{1,4})(?:\s*v\d+)?\b/i);
+  const mExplicit = cleaned.match(EPISODE_EXPLICIT_RE);
   if (mExplicit) return mExplicit[1].replace(/^0+/, '') || '0';
 
   // 2. Loose patterns like bare numbers: " 46", "~ 46" require a trailing bracket, paren, dot, or end-of-string
@@ -814,8 +865,8 @@ export function getCoreAnimeEpisodeKey(title) {
     // normalizeQuery rule 6b; without it the token lands inside the core key
     // and the same episode produces two different keys.
     .replace(/\bs\d{1,2}\b(?=\s*(?:[-~–]\s*\d|\s*$))/gi, ' ')
-    .replace(/\b(?:1080p|720p|480p|2160p|4k|bd|web-?dl|bdrip|hevc|h264|x264|x265|aac)\b/gi, '')
-    .replace(/\[\s*(?:1080p|720p|480p|2160p|4k|bd|web-?dl|bdrip|hevc|h264|x264|x265|aac)\s*\]/gi, '')
+    .replace(new RegExp(`\\b${QUALITY_TOKEN_SRC}\\b`, 'gi'), '')
+    .replace(new RegExp(`\\[\\s*${QUALITY_TOKEN_SRC}\\s*\\]`, 'gi'), '')
     .replace(/\b(?:end|ending|final|مكتمل)\b/gi, '')
     // Strip trailing scene tags ONLY after episode numbers at the tail
     .replace(/(\b(?:s\d{1,2}e\d{1,4}|\d{1,4})\b)(?:\s+[\(\[]?(?:cr|hidive|nf|netflix|dsnp|amzn|arabic|ara\s+ar|ar|web-?dl|web-?rip|multi-?subs?)[\)\]]?)+\s*$/i, '$1')
@@ -969,25 +1020,19 @@ export function getReleaseKeys(title, isOfficial = false, resolved = null) {
   if (coreKey && epNum) {
     const words = coreKey.split('_').filter(w => w && w !== epNum && !/^(?:season|s\d+|2nd|3rd|4th|part|the|and|no|wa|ga|to|de|ni|mo|na|202\d)$/i.test(w));
     if (words.length >= 2) {
-      // Count the title's OWN significant words: strip a TRAILING episode
-      // marker before counting. Supported forms: "02", "E02", "EP02", "E 02",
-      // "EP 02", "S1 E02" (and the already-normalized "S01E02" -> "_02").
-      // Without this, "Solo Leveling E02" looks like a three-word title
-      // (coreKey `solo_leveling_e02`) and loses its prefix2 bridge.
-      const epValue = Number(epNum);
-      // The E/EP marker is only trusted when the RAW title really ends with it:
-      // "Level E - 02" must keep its title word "E".
-      const rawHasMarkerEpisode = new RegExp(
-        `(?:^|[\\s:_.-])(?:s\\d{1,2}[\\s_]*)?(?:e|ep)[\\s_]*0*${epValue}$`,
-        'i',
-      ).test(String(title).trim());
-      const markerStripRe = new RegExp(`(?:_s\\d{1,2})?_(?:e|ep)_?0*${epValue}$`, 'i');
-      const digitStripRe = new RegExp(`_0*${epValue}$`);
-      const titleCore = (rawHasMarkerEpisode && markerStripRe.test(coreKey))
-        ? coreKey.replace(markerStripRe, '')
-        : coreKey.replace(digitStripRe, '');
-      const titleWords = titleCore.split('_').filter(w => w && !/^(?:season|s\d+|2nd|3rd|4th|part|the|and|no|wa|ga|to|de|ni|mo|na|202\d)$/i.test(w));
-      const prefix2 = titleWords.length === 2 ? titleWords.join('_') : null;
+      // Count the title's OWN significant words: strip the trailing episode
+      // marker with the SAME grammar the episode parser uses (E02 / EP02 /
+      // S1EP02 / Episode 02 / - 02 / bare 02, quality and font tags ignored),
+      // then normalize through the core-key normalizer. No per-format regexes.
+      const workCore = getCoreAnimeEpisodeKey(stripTrailingEpisodeMarker(title));
+      const titleWords = workCore.split('_').filter(w => w && !/^(?:season|s\d+|2nd|3rd|4th|part|the|and|no|wa|ga|to|de|ni|mo|na|202\d)$/i.test(w));
+      // Season isolation: a season-marked work must not emit the season-less
+      // 2-word prefix — it would bridge seasons in the unqualified direction.
+      // seasonOfReleaseTitle covers "Season 2"/"S2E02"; the coreKey pattern also
+      // covers the glued "S2EP02" spelling the parser accepts.
+      const seasonMarked = seasonOfReleaseTitle(title) != null
+        || /(?:^|_)s(?:0?[2-9]|[12]\d)[_\s-]*(?:e|ep)[_\s-]*\d/i.test(coreKey);
+      const prefix2 = (!seasonMarked && titleWords.length === 2) ? titleWords.join('_') : null;
       const prefix3 = words.slice(0, 3).join('_');
       const prefix4 = words.slice(0, 4).join('_');
       for (const ev of getEpKeyVariants(epNum)) {

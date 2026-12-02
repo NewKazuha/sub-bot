@@ -13,6 +13,7 @@ const {
   getReleaseKeys,
   computeReleaseKeySet,
   isReleaseAlreadyPosted,
+  stripTrailingEpisodeMarker,
 } = await import('../src/telegram-client.mjs');
 
 // ---------------------------------------------------------------------------
@@ -264,5 +265,83 @@ test('E/EP marker forms do not resurrect the Majo 2-word prefix', () => {
     assert.ok(!keys.includes('token_ep_9_sekai_saikyou'), `${form}: no 2-word prefix`);
     assert.ok(!keys.includes('official_ep_9_sekai_saikyou'), `${form}: no 2-word official prefix`);
     assert.ok(keys.includes('token_ep_9_sekai_saikyou_majo'), `${form}: prefix3 must remain`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// The shared episode grammar (S1E02 / S1EP02 / Episode 02 / E02) must keep the
+// work-title word count stable even with trailing quality/font tags, and the
+// dedup must work in BOTH directions on BOTH the fansub and official paths.
+// ---------------------------------------------------------------------------
+
+const MARKERS_WITH_TAGS = [
+  'S1E02', 'S1EP02', 'Episode 02', 'E02',
+].flatMap((marker) => ['[1080p]', '[+Fonts]', '1080p'].map((tag) => `${marker} ${tag}`));
+
+test('shared grammar: marker + trailing tag yields the same work title', () => {
+  for (const variant of MARKERS_WITH_TAGS) {
+    assert.equal(
+      stripTrailingEpisodeMarker(`[SubsPlease] Solo Leveling ${variant}`),
+      '[SubsPlease] Solo Leveling',
+      `${variant}: work title must drop the marker and the tag`,
+    );
+  }
+});
+
+test('marker + trailing tag emits token/official prefix2 (padded + unpadded)', () => {
+  for (const variant of MARKERS_WITH_TAGS) {
+    const title = `[SubsPlease] Solo Leveling ${variant}`;
+    const fansubKeys = getReleaseKeys(title, false);
+    const officialKeys = getReleaseKeys(title, true);
+
+    for (const ev of ['2', '02']) {
+      assert.ok(fansubKeys.includes(`token_ep_${ev}_solo_leveling`), `${variant}: fansub token_ep_${ev}`);
+      assert.ok(officialKeys.includes(`token_ep_${ev}_solo_leveling`), `${variant}: official token_ep_${ev}`);
+      assert.ok(officialKeys.includes(`official_ep_${ev}_solo_leveling`), `${variant}: official_ep_${ev}`);
+    }
+  }
+});
+
+test('marker + trailing tag dedupes against "- 02" both ways (fansub + official)', () => {
+  const canonical = '[SubsPlease] Solo Leveling - 02';
+
+  for (const variant of MARKERS_WITH_TAGS) {
+    const title = `[SubsPlease] Solo Leveling ${variant}`;
+
+    for (const isOfficial of [false, true]) {
+      const mode = isOfficial ? 'official' : 'fansub';
+      const canonicalKeys = getReleaseKeys(canonical, isOfficial);
+      const variantKeys = getReleaseKeys(title, isOfficial);
+
+      assert.equal(
+        isReleaseAlreadyPosted(new Set(canonicalKeys), variantKeys),
+        true,
+        `${variant} (${mode}): "- 02" must suppress the variant`,
+      );
+      assert.equal(
+        isReleaseAlreadyPosted(new Set(variantKeys), canonicalKeys),
+        true,
+        `${variant} (${mode}): the variant must suppress "- 02"`,
+      );
+    }
+  }
+});
+
+test('season-marked works keep season isolation (no season-less prefix2)', () => {
+  for (const title of [
+    '[SubsPlease] Solo Leveling Season 2 - 02',
+    '[SubsPlease] Solo Leveling S2E02',
+    '[SubsPlease] Solo Leveling S2EP02',
+    '[SubsPlease] Solo Leveling S2 E02',
+  ]) {
+    const keys = getReleaseKeys(title, true);
+    assert.ok(!keys.includes('token_ep_2_solo_leveling'), `${title}: no token prefix2`);
+    assert.ok(!keys.includes('official_ep_2_solo_leveling'), `${title}: no official prefix2`);
+  }
+
+  // Season 1 spellings still bridge.
+  for (const title of ['[SubsPlease] Solo Leveling S1E02', '[SubsPlease] Solo Leveling S1EP02']) {
+    const keys = getReleaseKeys(title, true);
+    assert.ok(keys.includes('token_ep_2_solo_leveling'), `${title}: season 1 keeps prefix2`);
   }
 });
