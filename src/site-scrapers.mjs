@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import fs from 'node:fs';
 import path from 'node:path';
-import { matchesEpisode, logSafe, isPcloudPublinkUrl } from './cloud-folders.mjs';
+import { matchesEpisode, logSafe, isPcloudPublinkUrl, extractExplicitEpisodeRange } from './cloud-folders.mjs';
 import { getCachedCanonical } from './title-identity.mjs';
 import { fetchRenderedHtml, isRocksDdlHost, isRocksHost, postJsonViaBrowser } from './browser-fetch.mjs';
 import {
@@ -610,6 +610,15 @@ function celestialNormalizeTokens(input, targetEp = '') {
   s = s.replace(/https?:\/\/[^\s]+/gi, ' ');
   s = s.replace(/\[[^\]]*\]/g, ' ');
   s = s.replace(/\([^)]*\)/g, ' ');
+  // An explicit episode RANGE ("04 ~ 06", "04–06") is metadata, not a title
+  // token: keeping its endpoints made a batch release fail to match its own
+  // series folder unless AniList canonicalization happened to save it.
+  // "Part 2 – 07" / "Season 2 – 07" is a PERIOD + episode, never a range.
+  s = s.replace(/\b\d{1,4}\s*[~–—]\s*\d{1,4}\b/gi, (match, offset, whole) => {
+    const head = String(whole).slice(0, offset);
+    if (/(?:part|season|cour|s)\s*$/i.test(head)) return match;
+    return ' ';
+  });
   s = s.replace(/\bep(?:isode)?\s*\.?\s*\d{1,4}(?:v\d+)?\b/gi, ' ');
   s = s.replace(/\bs\d{1,2}e(?:p(?:isode)?)?\s*\d{1,4}\b/gi, (_, season) => ` season${season} `);
   s = s.replace(/\b(?:part|cour)\s*(\d{1,2}|ii|iii|iv|v|vi)\b/gi, (_, value) => {
@@ -640,6 +649,19 @@ function celestialNormalizeTokens(input, targetEp = '') {
 
 function celestialPeriodMarker(input) {
   return celestialNormalizeTokens(input).find(token => /^(?:part|season)\d{1,2}$/.test(token)) || null;
+}
+
+// The episode RANGE of a batch title ("04 ~ 06"), via the SAME helper the
+// cloud folder selector uses. A period marker followed by an episode
+// ("Part 2 – 07") is NOT a range — extractExplicitEpisodeRange's own guard
+// covers S/Season only, so the period words are excluded here as well.
+function celestialBatchRange(releaseTitle) {
+  const text = String(releaseTitle ?? '');
+  const m = /(\d{1,4})\s*[~–—]\s*(\d{1,4})/i.exec(text);
+  if (!m) return [];
+  const head = text.slice(0, m.index) + m[1];
+  if (/(?:part|season|cour|s)\s*\d{0,2}\s*$/i.test(head)) return [];
+  return extractExplicitEpisodeRange(text);
 }
 
 function celestialChildUrl(parentUrl, name) {
@@ -1020,6 +1042,37 @@ function pickCelestialSubtitle(files, targetEp, batch) {
   return matched.length === 1 ? matched[0] : null;
 }
 
+/**
+ * Multi-episode fallback for a batch post whose folder holds ONE .ass/.srt per
+ * episode and NO batch archive (Celestial's usual layout). Exactly one file
+ * must match every requested episode; a missing episode, a duplicate, or a
+ * file claimed by two episodes rejects the WHOLE batch — a partial package is
+ * never published. Files outside the requested range are never selected.
+ */
+function pickCelestialBatchSelection(files, range) {
+  if (!Array.isArray(range) || range.length < 2) return null;
+  const candidates = files.filter(file =>
+    /\.(?:ass|srt)$/i.test(file.entry.name) &&
+    !isPureCelestialFontName(file.entry.name) &&
+    !file.pathNames.some(isPureCelestialFontName)
+  );
+  const picked = [];
+  const used = new Set();
+  for (const ep of range) {
+    const matches = candidates.filter(file => matchesEpisode(file.entry.name, String(ep)));
+    if (matches.length !== 1) return null;
+    const hit = matches[0];
+    const key = `${hit.directoryUrl}\u0000${hit.entry.name}`;
+    if (used.has(key)) return null;
+    used.add(key);
+    picked.push(hit);
+  }
+  return picked.map(file => ({
+    name: file.entry.name,
+    directUrl: goIndexEntryUrl(file.directoryUrl, file.entry),
+  }));
+}
+
 function pickCelestialFont(files) {
   const fonts = files.filter(file =>
     /\.(?:zip|rar|7z|ttf|otf)$/i.test(file.entry.name) &&
@@ -1049,21 +1102,47 @@ export async function resolveCelestialSubtitleFromIndex(releaseTitle, targetEp =
     const context = { ...options, deadline: options.deadline || Date.now() + 60_000 };
     const folders = await findCelestialSeriesFolders(releaseTitle, targetEp, context);
     if (!folders.length) return null;
+    // A batch post ("04 ~ 06") has no single episode: the range comes from the
+    // SAME helper the cloud folder selector uses. The batch ARCHIVE keeps
+    // priority; the per-episode fallback only runs when no folder yielded one.
+    const range = (options.batch === true && (targetEp == null || String(targetEp) === ''))
+      ? celestialBatchRange(releaseTitle)
+      : [];
+    const batchFallback = range.length > 1;
     const matches = [];
+    const batchMatches = [];
     for (const folder of folders) {
       const files = await scanCelestialFolderTree(folder.url, context, folder.folderId || null);
       const subtitle = pickCelestialSubtitle(files, targetEp, options.batch === true);
-      if (!subtitle) continue;
+      if (subtitle) {
+        const font = pickCelestialFont(files);
+        matches.push({
+          url: goIndexEntryUrl(subtitle.directoryUrl, subtitle.entry),
+          fontsUrl: font ? goIndexEntryUrl(font.directoryUrl, font.entry) : null,
+          fileName: subtitle.entry.name,
+          folderName: folder.name,
+          category: folder.category,
+        });
+        continue;
+      }
+      if (!batchFallback) continue;
+      const selection = pickCelestialBatchSelection(files, range);
+      if (!selection) continue;
       const font = pickCelestialFont(files);
-      matches.push({
-        url: goIndexEntryUrl(subtitle.directoryUrl, subtitle.entry),
+      batchMatches.push({
+        type: 'subtitles',
+        files: selection,
         fontsUrl: font ? goIndexEntryUrl(font.directoryUrl, font.entry) : null,
-        fileName: subtitle.entry.name,
         folderName: folder.name,
         category: folder.category,
+        range,
       });
     }
     if (matches.length === 1) return matches[0];
+    if (matches.length === 0 && batchMatches.length === 1) return batchMatches[0];
+    if (batchFallback && matches.length === 0) {
+      console.warn(`   ⚠️ Celestial index: batch ${logSafe(range.join('~'))} is incomplete or ambiguous (need exactly one .ass/.srt per episode)`);
+    }
     console.warn(`   ⚠️ Celestial index: no unambiguous subtitle for ${logSafe(releaseTitle)} ep ${logSafe(targetEp ?? '')}`);
     return null;
   } catch (error) {
@@ -1819,14 +1898,20 @@ export async function scrapePostPage(pageUrl, siteConfig = null, targetEp = null
       console.warn(`   ⚠️ Celestial index fallback found no subtitle for ${pageUrl}`);
       return null;
     }
+    const batchSelection = resolved.type === 'subtitles' && Array.isArray(resolved.files) && resolved.files.length > 1
+      ? resolved
+      : null;
     return {
       title: effectiveTitle,
       pageUrl,
-      bestDownloadUrl: resolved.url,
-      fileName: resolved.fileName,
+      bestDownloadUrl: batchSelection ? null : resolved.url,
+      fileName: batchSelection ? null : resolved.fileName,
+      // Multi-file selection (Celestial per-episode batch): the Telegram path
+      // downloads it with downloadCloudSubtitleSelection and packs ONE package.
+      subtitleSelection: batchSelection,
       source: 'celestial-index',
       videoLinks: {
-        directSub: resolved.url,
+        directSub: batchSelection ? null : resolved.url,
         fonts: resolved.fontsUrl,
         top4top: null,
         mediafire: null,

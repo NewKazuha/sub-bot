@@ -1751,7 +1751,8 @@ export function noteNoLinksOutcome(pageData, posted, msgKey, postPageUrl, countN
     log('log', `   ⏭️ Negative cache: no links for ${sourceHostOf(postPageUrl)} — skipped this cycle (no fetch).`);
     return true;
   }
-  if (pageData && !pageData.bestDownloadUrl && !pageData.videoLinks?.directSub) {
+  if (pageData && !pageData.bestDownloadUrl && !pageData.videoLinks?.directSub
+      && !(Array.isArray(pageData.subtitleSelection?.files) && pageData.subtitleSelection.files.length > 0)) {
     countNoLinks(postPageUrl);
     if (!recordPendingAttempt(posted, msgKey)) notePendingRefusal();
     log('warn', `   ⚠️ No download links found in ${sourceHostOf(postPageUrl)}`);
@@ -5372,6 +5373,75 @@ export async function checkTelegramChannels(existingClient = null) {
               try {
                 let downloadedFilePath = null;
                 let downloadedVideoSource = null;
+
+                // 0. Multi-file subtitle selection (Celestial per-episode batch:
+                //    the index stores 04.ass / 05.ass / 06.ass separately, so a
+                //    "04 ~ 06" post resolves to a selection, not a single URL).
+                //    downloadCloudSubtitleSelection keeps the per-file/batch caps,
+                //    the bounded parallelism, the safe names and the cleanup; a
+                //    failure of ANY file returns no package (all-or-none).
+                const subtitleSelection = pageData.subtitleSelection;
+                if (subtitleSelection && Array.isArray(subtitleSelection.files) && subtitleSelection.files.length > 1) {
+                  console.log(`   📥 Downloading subtitle batch (${subtitleSelection.files.length} files)...`);
+                  try {
+                    const batchZip = await downloadCloudSubtitleSelection(subtitleSelection, fansubWorkDir, postPageUrl);
+                    if (!batchZip || !fs.existsSync(batchZip)) throw new Error('subtitle batch download returned no package');
+                    downloadedFilePath = batchZip;
+
+                    // Fonts stay on their own path: they are NEVER part of the
+                    // subtitle selection. Bundle them exactly like the single
+                    // subtitle path does when the fonts URL is present.
+                    const batchFontsUrl = pageData.videoLinks?.fonts;
+                    if (batchFontsUrl && !isDriveFolderUrl(batchFontsUrl)) {
+                      try {
+                        const fontsTemp = path.join(fansubWorkDir, `fonts_${Date.now()}`);
+                        console.log(`   📥 Downloading accompanying fonts bundle: ${redactUrl(batchFontsUrl)}`);
+                        if (shouldDownloadViaBrowser(batchFontsUrl)) {
+                          const ok = await downloadViaBrowser(batchFontsUrl, fontsTemp);
+                          if (!ok) throw new Error('Browser font download failed');
+                        } else {
+                          await downloadFileToDisk(batchFontsUrl, fontsTemp, { Referer: postPageUrl });
+                        }
+                        const fontsFolder = path.join(fansubWorkDir, 'Fonts');
+                        fs.mkdirSync(fontsFolder, { recursive: true });
+                        let fontsReady = false;
+                        if (fs.existsSync(fontsTemp)) {
+                          if (validateFileMagic(fontsTemp)?.isArchive) {
+                            fontsReady = extractArchive(fontsTemp, fontsFolder) === true;
+                            try { fs.rmSync(fontsTemp, { force: true }); } catch { }
+                          } else {
+                            fontsReady = safeMoveFile(fontsTemp, path.join(fontsFolder, safeRemoteBaseName(batchFontsUrl))) === true;
+                          }
+                        }
+                        if (!fontsReady) {
+                          console.warn('   ⚠️ Fonts archive refused; publishing subtitle batch without fonts bundle.');
+                        } else {
+                          // Unpack the batch at the workdir ROOT (the same shape
+                          // as the single-subtitle path: .ass files + Fonts/).
+                          if (extractArchive(batchZip, fansubWorkDir) === true) {
+                            const repacked = path.join(fansubWorkDir, 'release.zip');
+                            packFolderToZip(fansubWorkDir, repacked);
+                            if (fs.existsSync(repacked) && fs.statSync(repacked).size > 100) {
+                              try { fs.rmSync(batchZip, { force: true }); } catch { }
+                              downloadedFilePath = repacked;
+                              console.log(`   📦 Packaged subtitle batch + fonts into ZIP: ${logSafe(path.basename(repacked))}`);
+                            } else {
+                              console.warn('   ⚠️ Could not repack subtitle batch with fonts; publishing the subtitle batch only.');
+                            }
+                          } else {
+                            console.warn('   ⚠️ Could not unpack subtitle batch for fonts; publishing the subtitle batch only.');
+                          }
+                        }
+                      } catch (e) {
+                        console.warn(`   ⚠️ Failed to bundle fonts with subtitle batch:`, logSafe(e && e.message));
+                      }
+                    }
+                  } catch (e) {
+                    // ALL-OR-NONE: a failed file means NO package and NO post.
+                    downloadedFilePath = null;
+                    console.warn(`   ⚠️ Subtitle batch download failed (not published):`, logSafe(e && e.message));
+                  }
+                }
 
                 // 1. Direct or Top4Top download
                 let directUrl = pageData.videoLinks?.directSub || (/\.(ass|srt|zip|rar|7z)$/i.test(pageData.bestDownloadUrl) ? pageData.bestDownloadUrl : null);

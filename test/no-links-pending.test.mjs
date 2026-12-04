@@ -77,3 +77,29 @@ test('fresh-process no-links scrapes record pending attempts and cap the 4th rec
   assert.deepEqual(fetched, ['999'], 'only the explicit task is fetched — capped message 42 is NOT');
   assert.ok(!fetched.includes('42'), 'the capped message is never re-fetched');
 });
+
+// A Celestial batch post resolves to a MULTI-FILE subtitle selection: it has
+// no single bestDownloadUrl/directSub by design. That is a valid download, so
+// it must never be classified (or recorded) as a no-links page.
+test('a valid multi-file subtitle selection is NOT classified as no-links', () => {
+  const posted = new Set();
+  const logs = [];
+  const classified = noteNoLinksOutcome(
+    {
+      bestDownloadUrl: null,
+      videoLinks: { directSub: null },
+      subtitleSelection: {
+        type: 'subtitles',
+        files: [{ name: 'a.ass' }, { name: 'b.ass' }, { name: 'c.ass' }],
+      },
+    },
+    posted,
+    MSG_KEY,
+    POST_URL,
+    () => {},
+    (level, text) => logs.push(`${level}:${text}`),
+  );
+  assert.equal(classified, false, 'a valid selection must not be a no-links outcome');
+  assert.equal(logs.length, 0, 'no no-links warning may be emitted');
+  assert.equal(pendingFor(posted, CHAT).length, 0, 'no pending attempt may be recorded');
+});

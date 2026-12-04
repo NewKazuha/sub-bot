@@ -1802,3 +1802,40 @@ test('T69 — tryBundleMatchingFonts bundles matched fonts into zip', async () =
   assert.ok(zipEntries.includes('sample.ass'));
   assert.ok(zipEntries.some(e => e.startsWith('Fonts/')));
 });
+
+// ---------------------------------------------------------------------------
+// Celestial per-episode batch: the selection produced by
+// resolveCelestialSubtitleFromIndex (04.ass / 05.ass / 06.ass, never 03 and
+// never the fonts archive) must become ONE package through the existing
+// downloadCloudSubtitleSelection path.
+// ---------------------------------------------------------------------------
+test('Celestial 04–06 selection packs exactly 04/05/06 into one zip', async () => {
+  const dest = tmpDir('celestial-batch-');
+  const files = ['04', '05', '06'].map((ep) => ({
+    name: `[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - ${ep}.ass`,
+    size: 1024,
+    directUrl: `https://subs.celestial-dragons.com/download.aspx?file=${ep}.ass`,
+  }));
+
+  const zipPath = await tc.downloadCloudSubtitleSelection(
+    { type: 'subtitles', files },
+    dest,
+    'https://www.celestial-dragons.com/mahou-shoujo-ikusei-keikaku-restart-04-06/',
+    {
+      downloadFile: async (url, destPath) => { fs.writeFileSync(destPath, `subtitle:${url}`); },
+    },
+  );
+
+  assert.ok(zipPath && fs.existsSync(zipPath), 'expected one zip package');
+  const entries = new AdmZip(zipPath)
+    .getEntries()
+    .filter((e) => !e.isDirectory)
+    .map((e) => e.entryName)
+    .sort();
+  assert.deepEqual(entries, [
+    '[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - 04.ass',
+    '[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - 05.ass',
+    '[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - 06.ass',
+  ]);
+  assert.ok(!entries.some((e) => /- 03\.ass$/.test(e)), '03 must never be in the package');
+});

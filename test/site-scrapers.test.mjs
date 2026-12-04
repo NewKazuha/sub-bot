@@ -1107,6 +1107,186 @@ test('Celestial resolver refuses multiple episode files when no target episode i
   assert.equal(result, null);
 });
 
+// ---------------------------------------------------------------------------
+// Celestial per-episode batch fallback ("04 ~ 06" with separate .ass files).
+// The folder holds ONE file per episode and NO batch archive: exactly the
+// requested episodes must be selected, one file each, and nothing else.
+// ---------------------------------------------------------------------------
+
+const BATCH_SERIES = 'Mahou Shoujo Ikusei Keikaku: Restart';
+const BATCH_TITLE = '[Celestial-Dragons] Mahou Shoujo Ikusei Keikaku: Restart – 04 ~ 06';
+const batchSub = (ep, suffix = '') => ({
+  name: `[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - ${ep}${suffix}.ass`,
+  mimeType: 'text/plain',
+  link: `/download.aspx?file=${ep}${suffix}.ass&expiry=1&mac=M${ep}`,
+});
+const BATCH_FONT = {
+  name: 'Fonts[v0].zip',
+  mimeType: 'application/zip',
+  link: '/download.aspx?file=Fonts%5Bv0%5D.zip&expiry=1&mac=FT',
+};
+
+function celestialBatchListings({ webFiles, completedWebFiles = null, seriesName = BATCH_SERIES } = {}) {
+  const folder = name => ({ name, mimeType: 'application/vnd.google-apps.folder' });
+  const listings = new Map([
+    ['/0:/', [folder('الأعمال الحالية'), folder('الأعمال المكتملة')]],
+    [`/0:/${'الأعمال الحالية'}/`, [folder(seriesName)]],
+    [`/0:/${'الأعمال المكتملة'}/`, completedWebFiles ? [folder(seriesName)] : []],
+    [`/0:/${'الأعمال الحالية'}/${seriesName}/`, [folder('WEB')]],
+    [`/0:/${'الأعمال الحالية'}/${seriesName}/WEB/`, webFiles],
+  ]);
+  if (completedWebFiles) {
+    listings.set(`/0:/${'الأعمال المكتملة'}/${seriesName}/`, [folder('WEB')]);
+    listings.set(`/0:/${'الأعمال المكتملة'}/${seriesName}/WEB/`, completedWebFiles);
+  }
+  return listings;
+}
+
+function installCelestialBatchStub(options = {}) {
+  __resetCelestialIndexState();
+  const listings = celestialBatchListings(options);
+  const calls = [];
+  __setCelestialFetchImpl(async (url, opts) => {
+    calls.push(url);
+    const pathname = decodeURIComponent(new URL(url).pathname);
+    const files = listings.get(pathname);
+    if (!files) throw new Error(`unexpected Celestial path: ${pathname}`);
+    return jsonResponse({ nextPageToken: null, curPageIndex: 0, data: { files } });
+  });
+  return { calls, listings };
+}
+
+const batchNames = (result) => result.files.map(f => f.name);
+
+test('Celestial batch 04~06 selects 04/05/06 only (03 and fonts excluded)', async () => {
+  installCelestialBatchStub({
+    webFiles: [batchSub('03'), batchSub('04'), batchSub('05'), batchSub('06'), BATCH_FONT],
+  });
+  const result = await resolveCelestialSubtitleFromIndex(BATCH_TITLE, '', { batch: true });
+  assert.ok(result, 'expected a per-episode batch selection');
+  assert.equal(result.type, 'subtitles');
+  assert.equal(result.files.length, 3);
+  assert.deepEqual(batchNames(result), [
+    '[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - 04.ass',
+    '[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - 05.ass',
+    '[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - 06.ass',
+  ]);
+  assert.ok(!result.files.some(f => /- 03\.ass$/.test(f.name)), '03 must never be selected');
+  assert.ok(!result.files.some(f => /fonts/i.test(f.name)), 'fonts are never subtitles');
+  assert.equal(result.fontsUrl, `https://subs.celestial-dragons.com${BATCH_FONT.link}`);
+});
+
+test('Celestial batch archive keeps priority over the per-episode fallback', async () => {
+  const archive = {
+    name: '[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - 04 ~ 06.zip',
+    mimeType: 'application/zip',
+    link: '/download.aspx?file=batch.zip&expiry=1&mac=BATCH',
+  };
+  installCelestialBatchStub({
+    webFiles: [batchSub('03'), batchSub('04'), batchSub('05'), batchSub('06'), archive, BATCH_FONT],
+  });
+  const result = await resolveCelestialSubtitleFromIndex(BATCH_TITLE, '', { batch: true });
+  assert.ok(result);
+  assert.equal(result.type, undefined, 'the archive is a single-file resolution');
+  assert.equal(result.url, `https://subs.celestial-dragons.com${archive.link}`);
+  assert.equal(result.fileName, archive.name);
+});
+
+test('Celestial batch fallback refuses a missing episode (no partial package)', async () => {
+  installCelestialBatchStub({
+    webFiles: [batchSub('03'), batchSub('04'), batchSub('06'), BATCH_FONT],
+  });
+  const result = await resolveCelestialSubtitleFromIndex(BATCH_TITLE, '', { batch: true });
+  assert.equal(result, null);
+});
+
+test('Celestial batch fallback refuses a duplicated episode', async () => {
+  installCelestialBatchStub({
+    webFiles: [batchSub('03'), batchSub('04'), batchSub('04', 'v2'), batchSub('05'), batchSub('06'), BATCH_FONT],
+  });
+  const result = await resolveCelestialSubtitleFromIndex(BATCH_TITLE, '', { batch: true });
+  assert.equal(result, null);
+});
+
+test('Celestial batch fallback refuses multiple complete folders (ambiguity policy)', async () => {
+  installCelestialBatchStub({
+    webFiles: [batchSub('04'), batchSub('05'), batchSub('06'), BATCH_FONT],
+    completedWebFiles: [batchSub('04'), batchSub('05'), batchSub('06'), BATCH_FONT],
+  });
+  const result = await resolveCelestialSubtitleFromIndex(BATCH_TITLE, '', { batch: true });
+  assert.equal(result, null);
+});
+
+test('Celestial batch fallback works when the primary listing is 403 (Chromium path)', async () => {
+  __resetCelestialIndexState();
+  const listings = celestialBatchListings({
+    webFiles: [batchSub('03'), batchSub('04'), batchSub('05'), batchSub('06'), BATCH_FONT],
+  });
+  let primaryCalls = 0;
+  __setCelestialFetchImpl(async () => {
+    primaryCalls++;
+    return {
+      ok: false,
+      status: 403,
+      headers: { get: () => 'text/html' },
+      body: { cancel: async () => { } },
+      text: async () => 'blocked',
+    };
+  });
+  const result = await resolveCelestialSubtitleFromIndex(BATCH_TITLE, '', {
+    batch: true,
+    browserFetchImpl: async (url) => {
+      const pathname = decodeURIComponent(new URL(url).pathname);
+      const files = listings.get(pathname);
+      if (!files) return null;
+      return { status: 200, text: JSON.stringify({ data: { files } }) };
+    },
+  });
+  assert.ok(result, 'the Chromium fallback must still produce the batch selection');
+  assert.equal(result.type, 'subtitles');
+  assert.equal(result.files.length, 3);
+  assert.deepEqual(batchNames(result), [
+    '[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - 04.ass',
+    '[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - 05.ass',
+    '[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - 06.ass',
+  ]);
+  assert.ok(primaryCalls > 0, 'the primary listing must have been attempted first');
+});
+
+test('scrapePostPage returns the Celestial batch selection, not a single bestDownloadUrl', async () => {
+  installCelestialBatchStub({
+    webFiles: [batchSub('03'), batchSub('04'), batchSub('05'), batchSub('06'), BATCH_FONT],
+  });
+  const pageData = await scrapePostPage(
+    'https://www.celestial-dragons.com/mahou-shoujo-ikusei-keikaku-restart-04-06/',
+    null,
+    '',
+    BATCH_TITLE,
+    { batch: true },
+  );
+  assert.ok(pageData);
+  assert.equal(pageData.source, 'celestial-index');
+  assert.equal(pageData.bestDownloadUrl, null);
+  assert.equal(pageData.videoLinks.directSub, null);
+  assert.ok(pageData.subtitleSelection, 'the multi-file selection must reach the caller');
+  assert.equal(pageData.subtitleSelection.files.length, 3);
+  assert.equal(pageData.videoLinks.fonts, `https://subs.celestial-dragons.com${BATCH_FONT.link}`);
+});
+
+test('Celestial single-episode resolution is unchanged by the batch fallback', async () => {
+  installCelestialBatchStub({
+    webFiles: [batchSub('03'), batchSub('04'), batchSub('05'), batchSub('06'), BATCH_FONT],
+  });
+  const result = await resolveCelestialSubtitleFromIndex(
+    '[Celestial-Dragons] Mahou Shoujo Ikusei Keikaku: Restart – 05',
+    '5',
+    { batch: false },
+  );
+  assert.ok(result);
+  assert.equal(result.type, undefined);
+  assert.equal(result.fileName, '[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - 05.ass');
+});
+
 test('Celestial resolver opens its circuit breaker after repeated transport failures', async () => {
   let calls = 0;
   __setCelestialFetchImpl(async () => {
