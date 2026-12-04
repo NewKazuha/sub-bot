@@ -1287,8 +1287,8 @@ test('Celestial single-episode resolution is unchanged by the batch fallback', a
   assert.equal(result.fileName, '[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - 05.ass');
 });
 
-test('Celestial batch range supports ~, –, - and "to" separators', async () => {
-  for (const sep of ['~', '–', '-', 'to']) {
+test('Celestial batch range supports ~, –, —, - and "to" separators', async () => {
+  for (const sep of ['~', '–', '—', '-', 'to']) {
     installCelestialBatchStub({
       webFiles: [batchSub('03'), batchSub('04'), batchSub('05'), batchSub('06'), BATCH_FONT],
     });
@@ -1302,6 +1302,10 @@ test('Celestial batch range supports ~, –, - and "to" separators', async () =>
       '[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - 06.ass',
     ]);
   }
+});
+
+test('Celestial batch range accepts the em-dash form 04 — 06 directly', () => {
+  assert.deepEqual(ss.__celestialBatchRange('[Celestial] Show – 04 — 06'), ['4', '5', '6']);
 });
 
 test('Celestial range matcher keeps period markers out (Part/Season/S)', () => {
@@ -1375,3 +1379,15 @@ test('scrapePostPage ignores Blogger <article data-url> container and selects re
   }
 });
 
+
+test('celestialBatchRange returns exactly the range celestialRangeMatch accepted (preceding Part text)', () => {
+  // The FIRST range-looking token is "Part 2 - 04" (a period marker + the
+  // range start). A second parser (extractExplicitEpisodeRange) would return
+  // 2..4; celestialBatchRange must return the range the shared matcher
+  // accepted: 4..6.
+  const title = '[Celestial] Chitose-kun wa Ramune Bin no Naka Part 2 - 04 — 06';
+  const match = ss.__celestialRangeMatch(title);
+  assert.ok(match, 'the shared matcher must find the real range');
+  assert.deepEqual(match.range, ['4', '5', '6'], 'the Part 2 - prefix is not a range');
+  assert.deepEqual(ss.__celestialBatchRange(title), match.range, 'no second parser may shift the range');
+});

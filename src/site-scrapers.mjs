@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import fs from 'node:fs';
 import path from 'node:path';
-import { matchesEpisode, logSafe, isPcloudPublinkUrl, extractExplicitEpisodeRange, CLOUD_RANGE_MAX_SPAN } from './cloud-folders.mjs';
+import { matchesEpisode, logSafe, isPcloudPublinkUrl, CLOUD_RANGE_MAX_SPAN } from './cloud-folders.mjs';
 import { getCachedCanonical } from './title-identity.mjs';
 import { fetchRenderedHtml, isRocksDdlHost, isRocksHost, postJsonViaBrowser } from './browser-fetch.mjs';
 import {
@@ -616,16 +616,20 @@ function celestialRangeMatch(input) {
   const re = /(\d{1,4})\s*(?:[-~–—]|\bto\b)\s*(\d{1,4})/gi;
   let m;
   while ((m = re.exec(text)) !== null) {
+    // A rejected candidate may CONSUME the start of the real range ("Part 2 -
+    // 04 — 06": the "2 - 04" match eats the "04"). Resume one character after
+    // its start so overlapping candidates are still seen.
+    const next = () => { re.lastIndex = m.index + 1; };
     const start = parseInt(m[1], 10);
     const end = parseInt(m[2], 10);
-    if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
-    if (!(start < end)) continue;
-    if (end - start > CLOUD_RANGE_MAX_SPAN) continue;
+    if (!Number.isFinite(start) || !Number.isFinite(end)) { next(); continue; }
+    if (!(start < end)) { next(); continue; }
+    if (end - start > CLOUD_RANGE_MAX_SPAN) { next(); continue; }
     const head = text.slice(0, m.index) + m[1];
-    if (/(?:S\d{1,2}|Season\s*\d{1,2}|Season)\s*$/i.test(head)) continue;
-    if (/(?:Part|Cour)\s*\d{1,2}\s*$/i.test(head)) continue;
-    if (/\dp/i.test(m[0])) continue;
-    if (/^\s*p/i.test(text.slice(m.index + m[0].length))) continue;
+    if (/(?:S\d{1,2}|Season\s*\d{1,2}|Season)\s*$/i.test(head)) { next(); continue; }
+    if (/(?:Part|Cour)\s*\d{1,2}\s*$/i.test(head)) { next(); continue; }
+    if (/\dp/i.test(m[0])) { next(); continue; }
+    if (/^\s*p/i.test(text.slice(m.index + m[0].length))) { next(); continue; }
     const range = [];
     for (let ep = start; ep <= end; ep++) range.push(String(ep));
     return { index: m.index, length: m[0].length, range };
@@ -679,18 +683,21 @@ function celestialPeriodMarker(input) {
   return celestialNormalizeTokens(input).find(token => /^(?:part|season)\d{1,2}$/.test(token)) || null;
 }
 
-// The episode RANGE of a batch title, via the SAME helper the cloud folder
-// selector uses. The shared matcher decides validity (including the Part/Cour
-// guard), and extractExplicitEpisodeRange produces the endpoints.
+// The episode RANGE of a batch title: the range celestialRangeMatch already
+// accepted. Never re-parsed by a second parser — a preceding "Part 2 -" text
+// must not shift the result to a different (period) range.
 function celestialBatchRange(releaseTitle) {
-  if (!celestialRangeMatch(releaseTitle)) return [];
-  return extractExplicitEpisodeRange(releaseTitle);
+  return celestialRangeMatch(releaseTitle)?.range ?? [];
 }
 
-// Test-only view of the shared range semantics (same convention as the other
+// Test-only views of the shared range semantics (same convention as the other
 // __ helpers below).
 export function __celestialBatchRange(releaseTitle) {
   return celestialBatchRange(releaseTitle);
+}
+
+export function __celestialRangeMatch(releaseTitle) {
+  return celestialRangeMatch(releaseTitle);
 }
 
 function celestialChildUrl(parentUrl, name) {
