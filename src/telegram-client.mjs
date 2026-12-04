@@ -5382,7 +5382,7 @@ export async function checkTelegramChannels(existingClient = null) {
                 //    failure of ANY file returns no package (all-or-none).
                 const subtitleSelection = pageData.subtitleSelection;
                 if (subtitleSelection && Array.isArray(subtitleSelection.files) && subtitleSelection.files.length > 1) {
-                  console.log(`   📥 Downloading subtitle batch (${subtitleSelection.files.length} files)...`);
+                  console.log(`   📥 Downloading subtitle batch (${subtitleSelection.files.length} files): ${subtitleSelection.files.map(f => logSafe(f.name)).join(' | ')}`);
                   try {
                     const batchZip = await downloadCloudSubtitleSelection(subtitleSelection, fansubWorkDir, postPageUrl);
                     if (!batchZip || !fs.existsSync(batchZip)) throw new Error('subtitle batch download returned no package');
