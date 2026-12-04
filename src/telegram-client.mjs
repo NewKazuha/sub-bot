@@ -5384,7 +5384,21 @@ export async function checkTelegramChannels(existingClient = null) {
                 if (subtitleSelection && Array.isArray(subtitleSelection.files) && subtitleSelection.files.length > 1) {
                   console.log(`   📥 Downloading subtitle batch (${subtitleSelection.files.length} files): ${subtitleSelection.files.map(f => logSafe(f.name)).join(' | ')}`);
                   try {
-                    const batchZip = await downloadCloudSubtitleSelection(subtitleSelection, fansubWorkDir, postPageUrl);
+                    // Celestial's signed links are Cloudflare-403 for a plain
+                    // fetch from the runner; the browser (the same one the
+                    // index fallback uses) is the transport that works. The
+                    // caps/parallelism/safe names/cleanup stay inside
+                    // downloadCloudSubtitleSelection.
+                    const batchZip = await downloadCloudSubtitleSelection(subtitleSelection, fansubWorkDir, postPageUrl, {
+                      downloadFile: async (url, destPath, headers, opts) => {
+                        if (shouldDownloadViaBrowser(url)) {
+                          const ok = await downloadViaBrowser(url, destPath);
+                          if (!ok) throw new Error('Browser download failed');
+                          return;
+                        }
+                        await downloadFileToDisk(url, destPath, headers, opts);
+                      },
+                    });
                     if (!batchZip || !fs.existsSync(batchZip)) throw new Error('subtitle batch download returned no package');
                     downloadedFilePath = batchZip;
 
