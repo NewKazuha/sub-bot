@@ -3645,6 +3645,21 @@ export async function buildPostCloudSources(videoLinks = {}, options = {}) {
 }
 
 /**
+ * An independent per-file cap: an injected downloader (or the Chromium path)
+ * may ignore `maxBytes`, so the file on disk is measured again. An oversized
+ * file is removed here and the WHOLE selection is refused (the caller's
+ * cleanup removes the rest of the package).
+ */
+function assertDownloadedFileSize(filePath, maxBytes) {
+  if (!filePath || !fs.existsSync(filePath)) return;
+  const size = fs.statSync(filePath).size;
+  if (size > maxBytes) {
+    try { fs.rmSync(filePath, { force: true }); } catch { }
+    throw cloudCapError('FILE_TOO_LARGE', `cloud file refused after download: ${size} bytes > ${maxBytes} bytes`);
+  }
+}
+
+/**
  * F2d — download a cloud SUBTITLE selection. One file is downloaded as it is;
  * several files are downloaded and packed into ONE package (the file names are
  * kept, the fonts are not touched here — that is the release path's job).
@@ -3698,6 +3713,8 @@ export async function downloadCloudSubtitleSelection(selection, destDir, referer
       try { fs.rmSync(dest, { force: true }); } catch { }
       throw e;
     }
+    // M7b: the downloader's own cap is not trusted — measure the file.
+    assertDownloadedFileSize(dest, maxBytes);
     return fs.existsSync(dest) ? dest : null;
   }
 
@@ -3725,6 +3742,9 @@ export async function downloadCloudSubtitleSelection(selection, destDir, referer
       if (f.node) await downloadNode(f.node, t.dest, unpackDir, { maxBytes: CLOUD_CAP_LIMITS.SUB_MAX_FILE_BYTES });
       else if (f.directUrl) await downloadFile(f.directUrl, t.dest, { Referer: referer }, { maxBytes: CLOUD_CAP_LIMITS.SUB_MAX_FILE_BYTES });
       else if (f.fileid != null && f.code) await downloadPcloud(f, t.dest, { maxBytes: CLOUD_CAP_LIMITS.SUB_MAX_FILE_BYTES });
+      // M7b: measure every file independently — a downloader that ignored
+      // `maxBytes` must not be able to smuggle an oversized file into the ZIP.
+      assertDownloadedFileSize(t.dest, CLOUD_CAP_LIMITS.SUB_MAX_FILE_BYTES);
     });
     // C7c: the listing of a direct-URL source carries no reliable size, so
     // the batch total is checked AFTER the download (a stat of the files).
@@ -5392,7 +5412,7 @@ export async function checkTelegramChannels(existingClient = null) {
                     const batchZip = await downloadCloudSubtitleSelection(subtitleSelection, fansubWorkDir, postPageUrl, {
                       downloadFile: async (url, destPath, headers, opts) => {
                         if (shouldDownloadViaBrowser(url)) {
-                          const ok = await downloadViaBrowser(url, destPath);
+                          const ok = await downloadViaBrowser(url, destPath, { maxBytes: opts?.maxBytes });
                           if (!ok) throw new Error('Browser download failed');
                           return;
                         }
@@ -5484,7 +5504,7 @@ export async function checkTelegramChannels(existingClient = null) {
                     // 4 GiB ceiling.
                     dlOptions.maxBytes = CLOUD_CAP_LIMITS.CLOUD_FILE_MAX_BYTES;
                     if (shouldDownloadViaBrowser(directUrl)) {
-                      const ok = await downloadViaBrowser(directUrl, tempDest);
+                      const ok = await downloadViaBrowser(directUrl, tempDest, { maxBytes: dlOptions.maxBytes });
                       if (!ok) throw new Error('Browser download failed');
                     } else {
                       await downloadFileToDisk(directUrl, tempDest, { Referer: postPageUrl }, dlOptions);

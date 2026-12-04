@@ -1839,3 +1839,37 @@ test('Celestial 04–06 selection packs exactly 04/05/06 into one zip', async ()
   ]);
   assert.ok(!entries.some((e) => /- 03\.ass$/.test(e)), '03 must never be in the package');
 });
+
+// ---------------------------------------------------------------------------
+// M7b — the per-file cap is enforced from the FILE ON DISK, not from the
+// downloader's good behaviour. A downloader that ignores opts.maxBytes must
+// still be refused, the package must not be packed, and nothing may survive.
+// ---------------------------------------------------------------------------
+test('an oversized file is refused even when the downloader ignores maxBytes', async () => {
+  const dest = tmpDir('cloud-stat-cap-');
+  const files = ['04', '05'].map((ep) => ({
+    name: `Show - ${ep}.ass`,
+    size: 1024,
+    directUrl: `https://example.test/${ep}.ass`,
+  }));
+  let packCalls = 0;
+  const oversize = cf.CLOUD_CAP_LIMITS.SUB_MAX_FILE_BYTES + 1;
+
+  await assert.rejects(
+    () => tc.downloadCloudSubtitleSelection({ type: 'subtitles', files }, dest, 'https://ref.test', {
+      downloadFile: async (url, destPath) => {
+        // Deliberately ignores opts.maxBytes: 64 MiB + 1 for the first file.
+        fs.writeFileSync(destPath, Buffer.alloc(url.includes('/04.') ? oversize : 16, 0x41));
+      },
+      packFolder: () => { packCalls += 1; },
+    }),
+    (e) => {
+      assert.equal(e.name, 'CloudCapError');
+      assert.equal(e.code, 'FILE_TOO_LARGE');
+      return true;
+    },
+  );
+
+  assert.equal(packCalls, 0, 'packFolder must never run for an oversized file');
+  assert.deepEqual(entriesOf(dest), [], 'the unpack directory must be removed');
+});

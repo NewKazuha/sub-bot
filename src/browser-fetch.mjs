@@ -224,7 +224,8 @@ export async function postJsonViaBrowser(url, body, { timeoutMs = 60000, maxByte
  * `context.request` uses Node's HTTP stack and gets 403'd.
  * Returns true on success, false on failure (never throws).
  */
-export async function downloadViaBrowser(url, destPath) {
+export async function downloadViaBrowser(url, destPath, options = {}) {
+  const maxBytes = Number(options.maxBytes);
   let page = null;
   try {
     const context = await getContext();
@@ -258,6 +259,17 @@ export async function downloadViaBrowser(url, destPath) {
       }
     } finally {
       await fh.close();
+    }
+    // An independent cap: the browser download cannot be bounded by the fetch
+    // options, so the file on disk is measured here and an oversized payload
+    // is removed (the caller treats `false` as a failed download).
+    if (Number.isFinite(maxBytes) && maxBytes > 0) {
+      const stat = await fs.stat(destPath);
+      if (stat.size > maxBytes) {
+        console.warn(`[browser-fetch] Refusing oversized download (${stat.size} > ${maxBytes} bytes) for ${redactUrl(url)}`);
+        await fs.unlink(destPath).catch(() => {});
+        return false;
+      }
     }
     return true;
   } catch (e) {

@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import fs from 'node:fs';
 import path from 'node:path';
-import { matchesEpisode, logSafe, isPcloudPublinkUrl, extractExplicitEpisodeRange } from './cloud-folders.mjs';
+import { matchesEpisode, logSafe, isPcloudPublinkUrl, extractExplicitEpisodeRange, CLOUD_RANGE_MAX_SPAN } from './cloud-folders.mjs';
 import { getCachedCanonical } from './title-identity.mjs';
 import { fetchRenderedHtml, isRocksDdlHost, isRocksHost, postJsonViaBrowser } from './browser-fetch.mjs';
 import {
@@ -605,20 +605,48 @@ function celestialPeriodNumber(value) {
   return /^\d+$/.test(raw) ? Number(raw) : (roman[raw] || null);
 }
 
+// ONE range matcher shared by the title-token normalizer and the batch-range
+// extraction. It mirrors extractExplicitEpisodeRange's semantics — "04 ~ 06",
+// "04 – 06", "04 - 06", "04 to 06", start < end, span cap, resolution guards,
+// S/Season period guard — and adds the Part/Cour period guard. A period marker
+// followed by an episode ("Part 2 - 07", "Season 2 - 07", "S2 - 07") is NEVER
+// a range.
+function celestialRangeMatch(input) {
+  const text = String(input ?? '');
+  const re = /(\d{1,4})\s*(?:[-~–—]|\bto\b)\s*(\d{1,4})/gi;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const start = parseInt(m[1], 10);
+    const end = parseInt(m[2], 10);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+    if (!(start < end)) continue;
+    if (end - start > CLOUD_RANGE_MAX_SPAN) continue;
+    const head = text.slice(0, m.index) + m[1];
+    if (/(?:S\d{1,2}|Season\s*\d{1,2}|Season)\s*$/i.test(head)) continue;
+    if (/(?:Part|Cour)\s*\d{1,2}\s*$/i.test(head)) continue;
+    if (/\dp/i.test(m[0])) continue;
+    if (/^\s*p/i.test(text.slice(m.index + m[0].length))) continue;
+    const range = [];
+    for (let ep = start; ep <= end; ep++) range.push(String(ep));
+    return { index: m.index, length: m[0].length, range };
+  }
+  return null;
+}
+
 function celestialNormalizeTokens(input, targetEp = '') {
   let s = String(input ?? '');
   s = s.replace(/https?:\/\/[^\s]+/gi, ' ');
   s = s.replace(/\[[^\]]*\]/g, ' ');
   s = s.replace(/\([^)]*\)/g, ' ');
-  // An explicit episode RANGE ("04 ~ 06", "04–06") is metadata, not a title
-  // token: keeping its endpoints made a batch release fail to match its own
-  // series folder unless AniList canonicalization happened to save it.
-  // "Part 2 – 07" / "Season 2 – 07" is a PERIOD + episode, never a range.
-  s = s.replace(/\b\d{1,4}\s*[~–—]\s*\d{1,4}\b/gi, (match, offset, whole) => {
-    const head = String(whole).slice(0, offset);
-    if (/(?:part|season|cour|s)\s*$/i.test(head)) return match;
-    return ' ';
-  });
+  // An explicit episode RANGE ("04 ~ 06", "04 – 06", "04 - 06", "04 to 06")
+  // is metadata, not a title token: keeping its endpoints made a batch release
+  // fail to match its own series folder unless AniList canonicalization
+  // happened to save it. The shared matcher keeps "Part 2 - 07" / "Season 2 -
+  // 07" / "S2 - 07" intact (period + episode, never a range).
+  const rangeMatch = celestialRangeMatch(s);
+  if (rangeMatch) {
+    s = `${s.slice(0, rangeMatch.index)} ${s.slice(rangeMatch.index + rangeMatch.length)}`;
+  }
   s = s.replace(/\bep(?:isode)?\s*\.?\s*\d{1,4}(?:v\d+)?\b/gi, ' ');
   s = s.replace(/\bs\d{1,2}e(?:p(?:isode)?)?\s*\d{1,4}\b/gi, (_, season) => ` season${season} `);
   s = s.replace(/\b(?:part|cour)\s*(\d{1,2}|ii|iii|iv|v|vi)\b/gi, (_, value) => {
@@ -651,17 +679,18 @@ function celestialPeriodMarker(input) {
   return celestialNormalizeTokens(input).find(token => /^(?:part|season)\d{1,2}$/.test(token)) || null;
 }
 
-// The episode RANGE of a batch title ("04 ~ 06"), via the SAME helper the
-// cloud folder selector uses. A period marker followed by an episode
-// ("Part 2 – 07") is NOT a range — extractExplicitEpisodeRange's own guard
-// covers S/Season only, so the period words are excluded here as well.
+// The episode RANGE of a batch title, via the SAME helper the cloud folder
+// selector uses. The shared matcher decides validity (including the Part/Cour
+// guard), and extractExplicitEpisodeRange produces the endpoints.
 function celestialBatchRange(releaseTitle) {
-  const text = String(releaseTitle ?? '');
-  const m = /(\d{1,4})\s*[~–—]\s*(\d{1,4})/i.exec(text);
-  if (!m) return [];
-  const head = text.slice(0, m.index) + m[1];
-  if (/(?:part|season|cour|s)\s*\d{0,2}\s*$/i.test(head)) return [];
-  return extractExplicitEpisodeRange(text);
+  if (!celestialRangeMatch(releaseTitle)) return [];
+  return extractExplicitEpisodeRange(releaseTitle);
+}
+
+// Test-only view of the shared range semantics (same convention as the other
+// __ helpers below).
+export function __celestialBatchRange(releaseTitle) {
+  return celestialBatchRange(releaseTitle);
 }
 
 function celestialChildUrl(parentUrl, name) {

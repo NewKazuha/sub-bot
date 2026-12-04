@@ -1287,6 +1287,42 @@ test('Celestial single-episode resolution is unchanged by the batch fallback', a
   assert.equal(result.fileName, '[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - 05.ass');
 });
 
+test('Celestial batch range supports ~, –, - and "to" separators', async () => {
+  for (const sep of ['~', '–', '-', 'to']) {
+    installCelestialBatchStub({
+      webFiles: [batchSub('03'), batchSub('04'), batchSub('05'), batchSub('06'), BATCH_FONT],
+    });
+    const title = `[Celestial-Dragons] Mahou Shoujo Ikusei Keikaku: Restart – 04 ${sep} 06`;
+    const result = await resolveCelestialSubtitleFromIndex(title, '', { batch: true });
+    assert.ok(result, `separator ${JSON.stringify(sep)} must produce a batch selection`);
+    assert.equal(result.type, 'subtitles');
+    assert.deepEqual(batchNames(result), [
+      '[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - 04.ass',
+      '[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - 05.ass',
+      '[Celestial Dragons] Mahou Shoujo Ikusei Keikaku - Restart - 06.ass',
+    ]);
+  }
+});
+
+test('Celestial range matcher keeps period markers out (Part/Season/S)', () => {
+  for (const title of [
+    'Chitose-kun wa Ramune Bin no Naka Part 2 - 07',
+    'Chitose-kun wa Ramune Bin no Naka Part 2 – 07',
+    'Ao no Hako Season 2 - 07',
+    'Ao no Hako S2 - 07',
+  ]) {
+    assert.deepEqual(ss.__celestialBatchRange(title), [], `${title} must not be a range`);
+  }
+  for (const title of [
+    '[Celestial] Show – 04 ~ 06',
+    '[Celestial] Show – 04 – 06',
+    '[Celestial] Show – 04 - 06',
+    '[Celestial] Show – 04 to 06',
+  ]) {
+    assert.deepEqual(ss.__celestialBatchRange(title), ['4', '5', '6'], `${title} must be a range`);
+  }
+});
+
 test('Celestial resolver opens its circuit breaker after repeated transport failures', async () => {
   let calls = 0;
   __setCelestialFetchImpl(async () => {
