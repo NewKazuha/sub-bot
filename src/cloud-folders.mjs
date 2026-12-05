@@ -474,7 +474,15 @@ export function extractEpisodesFromText(text) {
   for (const m of singleMatches) {
     // A period number ("Season 2 - 05", "Part 2 - 08") is not an episode:
     // skip the "2" that the whitespace prefix would otherwise add.
-    const head = cleaned.slice(0, m.index) + m[1];
+    //
+    // The guard must look at the ORIGINAL text up to the end of the number —
+    // never at the number glued onto the text before the match. Gluing erased
+    // the separator and fabricated a season marker: in
+    // "[Celestial-Dragons] Black Clover 2nd Season - 10" the episode "10"
+    // became "Season 10", was read as a period number and dropped, so the
+    // file matched no episode at all (live defect 2026-12-05).
+    const numberStart = m.index + m[0].lastIndexOf(m[1]);
+    const head = cleaned.slice(0, numberStart + m[1].length);
     if (/\b(?:[SP]\d{1,2}|(?:Season|Part|Cour)\s*\d{1,2}|Season|Part|Cour)\s*$/i.test(head)) continue;
     const num = m[1].replace(/^0+/, '') || '0';
     eps.add(num);

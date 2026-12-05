@@ -88,6 +88,26 @@ test('R2b — spelled-out season numbers are not ranges, in either parser', () =
   assert.deepEqual(cf.extractEpisodesFromText('E01 - E12.ass'), ['1', '12'], 'E01 - E12 stays as two endpoints');
 });
 
+test('R2c — "2nd Season - 10" keeps episode 10 (guard must not read it as "Season 10")', () => {
+  // Live defect 2026-12-05: Celestial-Dragons' "[Celestial-Dragons] Black
+  // Clover 2nd Season - 10.7z" yielded NO episode at all, so the index
+  // resolver reported "no unambiguous subtitle" and the release was never
+  // published while every cycle retried it.
+  const name = '[Celestial-Dragons] Black Clover 2nd Season - 10.7z';
+  assert.deepEqual(cf.extractEpisodesFromText(name), ['10'], 'episode 10 is parsed');
+  assert.equal(cf.matchesEpisode(name, '10'), true, 'the requested episode matches');
+  assert.equal(cf.matchesEpisode(name, '1'), false, 'episode 1 is absent');
+  assert.equal(cf.matchesEpisode(name, '9'), false, 'episode 9 is absent');
+
+  // Same shape without the team bracket / with an ordinal season marker.
+  assert.deepEqual(cf.extractEpisodesFromText('Black Clover 2nd Season - 10'), ['10']);
+  assert.deepEqual(cf.extractEpisodesFromText('Some Show 3rd Season - 04.ass'), ['4']);
+
+  // A bare period marker still carries no episode.
+  assert.deepEqual(cf.extractEpisodesFromText('Black Clover 2nd Season'), []);
+  assert.deepEqual(cf.extractEpisodesFromText('Black Clover Season 2.ass'), []);
+});
+
 // ---------------------------------------------------------------------------
 // Fix C — an EPISODE_ABSENT subtitle branch must fall through to the MKV
 // branch of findBestFileInMediafire / findBestFileInDrive.
