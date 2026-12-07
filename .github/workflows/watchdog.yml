@@ -1,0 +1,55 @@
+name: Monitor Watchdog
+
+# The monitor keeps itself alive by dispatching the next run at the end of
+# every window. When that dispatched run never STARTS (GitHub Actions
+# `startup_failure`, observed 2026-12-07 19:18Z), no job exists, no failure
+# notification fires, and the bot stays down until a human notices. The `*/15`
+# cron is not a fallback: the chained dispatch always occupies the pending
+# slot, so only 1 of the last 10 runs came from `schedule`.
+#
+# This workflow is that missing fallback: an independent trigger in its own
+# concurrency group that re-arms the monitor whenever the last run is stale.
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Only report the decision (do not dispatch the monitor)'
+        type: boolean
+        default: false
+      stale_minutes:
+        description: 'Age in minutes after which a completed run means the chain is dead'
+        required: false
+        default: '10'
+
+concurrency:
+  group: anime-sub-watchdog
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Re-arm the monitor if the chain is dead
+        env:
+          # GITHUB_TOKEN can never trigger workflow_dispatch — a PAT is
+          # mandatory here, exactly like the chain step in bot-monitor.yml.
+          GH_PAT: ${{ secrets.GH_PAT }}
+          REPO: ${{ github.repository }}
+          WORKFLOW: bot-monitor.yml
+          STALE_MINUTES: ${{ github.event_name == 'workflow_dispatch' && inputs.stale_minutes || '10' }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '1' || '0' }}
+        run: bash scripts/watchdog.sh
