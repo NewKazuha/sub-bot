@@ -226,9 +226,28 @@ export async function postJsonViaBrowser(url, body, { timeoutMs = 60000, maxByte
  */
 export async function downloadViaBrowser(url, destPath, options = {}) {
   const maxBytes = Number(options.maxBytes);
+  const cookieHeader = String(options.cookieHeader || '');
   let page = null;
   try {
     const context = await getContext();
+    if (cookieHeader) {
+      const target = new URL(url);
+      if (target.protocol !== 'https:' || target.hostname.toLowerCase() !== 'ddl.anime-san.com' || target.port || target.username || target.password) return false;
+      const cookies = String(cookieHeader).split(';').map(pair => {
+        const eq = pair.indexOf('=');
+        return eq > 0 ? { name: pair.slice(0, eq).trim(), value: pair.slice(eq + 1).trim() } : null;
+      }).filter(cookie => cookie?.name);
+      if (cookies.length) {
+        await context.addCookies(cookies.map(cookie => ({
+          ...cookie,
+          domain: 'ddl.anime-san.com',
+          path: '/',
+          secure: true,
+          httpOnly: true,
+          sameSite: 'Lax',
+        })));
+      }
+    }
     page = await context.newPage();
     const [download] = await Promise.all([
       page.waitForEvent('download', { timeout: 120000 }),

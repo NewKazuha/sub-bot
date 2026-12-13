@@ -10,7 +10,7 @@ import { finished, pipeline } from 'node:stream/promises';
 import AdmZip from 'adm-zip';
 import SevenZip from '7zip-bin';
 import { CONFIG } from './config.mjs';
-import { scrapePostPage as baseScrapePostPage, resolveSubtitleFromDirectory as baseResolveSubtitleFromDirectory, resolveBuzzheavierDownloadUrl, isCelestialIndexHost } from './site-scrapers.mjs';
+import { scrapePostPage as baseScrapePostPage, resolveSubtitleFromDirectory as baseResolveSubtitleFromDirectory, resolveBuzzheavierDownloadUrl, isCelestialIndexHost, isAnimeSanDdlHost, getAnimeSanDdlCookieHeader } from './site-scrapers.mjs';
 import { sendDocument, escapeHtml } from './telegram.mjs';
 import {
   findBestFileInMegaFolder,
@@ -89,7 +89,7 @@ export function isUrlHostOf(url, domain) {
 }
 
 export function shouldDownloadViaBrowser(url) {
-  return isRocksDdlHost(url) || isCelestialIndexHost(url);
+  return isRocksDdlHost(url) || isCelestialIndexHost(url) || isAnimeSanDdlHost(url);
 }
 
 // Extract the FIRST URL in `text` whose hostname is one of `domains`. The
@@ -635,13 +635,14 @@ export function handleCloudCapRefusal(e, { kind, url, label }) {
 // work-title stripper (shared QUALITY_TOKEN_SRC).
 // ---------------------------------------------------------------------------
 const EPISODE_SEASON_TOKEN_SRC = '(\\d{1,2})\\s*E(?:P|pisode)?\\s*(\\d{1,4})';
-const EPISODE_EXPLICIT_TOKEN_SRC = '(?:\\s+-\\s*|\\bep(?:isode)?\\s*|\\be\\s*|#\\s*|الحلقة\\s*|حلقة\\s*)(\\d{1,4})(?:\\s*v\\d+)?';
+const EPISODE_EXPLICIT_TOKEN_SRC = '(?:\\s+[-–—]\\s*|\\bep(?:isode)?\\s*|\\be\\s*|#\\s*|الحلقة\\s*|حلقة\\s*)(\\d{1,4})(?:\\s*v\\d+)?';
 const EPISODE_BARE_TOKEN_SRC = '(?:\\s+|~)(\\d{1,4})(?:\\s*v\\d+)?';
+const EPISODE_END_TAG_SRC = '(?:\\s*(?:\\[\\s*(?:end|final)\\s*\\]|\\(\\s*(?:end|final)\\s*\\)|\\b(?:end|final)\\b))?';
 
 const EPISODE_SEASON_RE = new RegExp(`\\bS${EPISODE_SEASON_TOKEN_SRC}\\b`, 'i');
 const EPISODE_EXPLICIT_RE = new RegExp(`${EPISODE_EXPLICIT_TOKEN_SRC}\\b`, 'i');
 const EPISODE_TAIL_RE = new RegExp(
-  `(?:\\bS${EPISODE_SEASON_TOKEN_SRC}|${EPISODE_EXPLICIT_TOKEN_SRC}|${EPISODE_BARE_TOKEN_SRC})\\s*$`,
+  `(?:\\bS${EPISODE_SEASON_TOKEN_SRC}|${EPISODE_EXPLICIT_TOKEN_SRC}|${EPISODE_BARE_TOKEN_SRC})${EPISODE_END_TAG_SRC}\\s*$`,
   'i',
 );
 
@@ -681,7 +682,7 @@ export function extractEpisodeNumber(text) {
 
   // Range matching: "01-12", "01~03", "01 to 12" -> ranges are batches, not single episodes
   // But skip period markers like "S01 - 02", "Season 2 - 08", "Part 2 - 08", "Cour 2 - 08", "P2 - 08"
-  for (const rangeMatch of cleaned.matchAll(/(\d{1,4})\s*(?:[-&~–]|to|and)\s*(\d{1,4})/gi)) {
+  for (const rangeMatch of cleaned.matchAll(/(\d{1,4})\s*(?:[-&~–—]|to|and)\s*(\d{1,4})/gi)) {
     const head = cleaned.slice(0, rangeMatch.index);
     if (/\b(?:part|cour|season|[ps])\s*$/i.test(head)) continue;
     const start = parseInt(rangeMatch[1], 10);
@@ -713,7 +714,7 @@ export function extractEpisodeNumber(text) {
 
   // 2. Loose patterns like bare numbers: " 46", "~ 46" require a trailing bracket, paren, dot, or end-of-string
   // Skip period numbers like "Season 2" or "Part 2" when no episode token follows.
-  for (const m of cleaned.matchAll(/(?:\s+|~)(\d{1,4})(?:\s*v\d+)?(?=\s*\[|\s*\(|\s*\.|\s*$)/gi)) {
+  for (const m of cleaned.matchAll(/(?:\s+|~)(\d{1,4})(?:\s*v\d+)?(?=\s*\[|\s*\(|\s*\.|\s+(?:end|final)\b|\s*$)/gi)) {
     const head = cleaned.slice(0, m.index);
     if (/\b(?:season|part|cour|act|سيزون)\s*$/i.test(head)) continue;
     return m[1].replace(/^0+/, '') || '0';
@@ -1945,7 +1946,7 @@ export function cleanEnglishTitleFromFilename(fileName, teamName = '') {
 // token: " - 001", "_001", " E01", " EP01", "#01". A number anywhere else
 // ("5 Cent-per-Second", "S2") belongs to the title and must survive.
 const EPISODE_TOKEN_PATTERNS = [
-  /(\s+-\s*)(\d{1,4})(?=\s|$|[\[\]().])/g,                       // " - 001"
+  /(\s+[-–—]\s*)(\d{1,4})(?=\s|$|[\[\]().])/g,                    // " - 001" / " – 001"
   /(_)(\d{1,4})(?=\s|$|[\[\]().])/g,                             // "_001"
   /(\s+[eE][pP]?(?:isode)?\.?\s*)(\d{1,4})(?=\s|$|[\[\]().])/g,  // " E01" / " EP01"
   /(\s*#\s*)(\d{1,4})(?=\s|$|[\[\]().])/g,                       // "#01"
@@ -1963,7 +1964,8 @@ function stripEpisodeTokenFromName(name, episodeNumber) {
   if (!Number.isFinite(target) || target <= 0) return name;
   let out = String(name);
   for (const re of EPISODE_TOKEN_PATTERNS) {
-    out = out.replace(re, (match, prefix, digits) => (
+    const rx = new RegExp(`${re.source}${EPISODE_END_TAG_SRC}`, 'gi');
+    out = out.replace(rx, (match, prefix, digits) => (
       parseInt(digits, 10) === target ? '' : match
     ));
   }
@@ -2263,7 +2265,6 @@ export function formatCleanCaption(title, isZip = false, isOfficial = false, has
 }
 
 const TELEGRAM_FILENAME_MAX_LEN = 59;
-const TRUNCATION_ELLIPSIS = '...';
 
 function utf8ByteLen(text) {
   return Buffer.byteLength(text, 'utf8');
@@ -2313,8 +2314,8 @@ export function getSafeTelegramFileName(name, ext = '.ass') {
     .trim();
   // Telegram servers normalize/mangle document filenames (stripping brackets and
   // replacing spaces/hyphens with underscores) once names exceed ~60-64 chars.
-  // Cap total filename (including extension) below 60 chars/bytes and mark
-  // truncated titles with "...".
+  // Cap total filename (including extension) below 60 chars/bytes cleanly at
+  // word boundaries without inserting "..." into the downloaded filename.
   const maxBaseLen = TELEGRAM_FILENAME_MAX_LEN - ext.length;
   const maxBaseBytes = TELEGRAM_FILENAME_MAX_LEN - utf8ByteLen(ext);
 
@@ -2327,20 +2328,18 @@ export function getSafeTelegramFileName(name, ext = '.ass') {
     const suffix = suffixMatch ? suffixMatch[1] : '';
     const middle = remainder.slice(0, remainder.length - suffix.length);
 
-    const ellipsisBytes = utf8ByteLen(TRUNCATION_ELLIPSIS);
-    const availMiddleChars = maxBaseLen - prefix.length - suffix.length - TRUNCATION_ELLIPSIS.length;
-    const availMiddleBytes = maxBaseBytes - utf8ByteLen(prefix) - utf8ByteLen(suffix) - ellipsisBytes;
+    const availMiddleChars = maxBaseLen - prefix.length - suffix.length;
+    const availMiddleBytes = maxBaseBytes - utf8ByteLen(prefix) - utf8ByteLen(suffix);
 
     let shortened = '';
     if (availMiddleChars > 5 && availMiddleBytes > 5) {
       const shortenedMiddle = trimTruncatedTitlePart(middle, availMiddleChars, availMiddleBytes);
       if (shortenedMiddle) {
-        shortened = `${prefix}${shortenedMiddle}${TRUNCATION_ELLIPSIS}${suffix}`;
+        shortened = `${prefix}${shortenedMiddle}${suffix}`;
       }
     }
     if (!shortened) {
-      const body = trimTruncatedTitlePart(clean, maxBaseLen - TRUNCATION_ELLIPSIS.length, maxBaseBytes - ellipsisBytes);
-      shortened = body ? `${body}${TRUNCATION_ELLIPSIS}` : sliceWithinLimit(clean, maxBaseLen, maxBaseBytes);
+      shortened = trimTruncatedTitlePart(clean, maxBaseLen, maxBaseBytes) || sliceWithinLimit(clean, maxBaseLen, maxBaseBytes);
     }
     clean = shortened;
   }
@@ -2709,6 +2708,86 @@ export function packFolderToZip(folderPath, destZipPath) {
   addRecursive(folderPath);
   zip.writeZip(destZipPath);
   return destZipPath;
+}
+
+async function stageFontsFromUrl(fontsUrl, fontsFolder, tempDir, refererUrl) {
+  const fontsTemp = path.join(tempDir, `fonts_${Date.now()}`);
+  console.log(`   📥 Downloading accompanying fonts bundle: ${redactUrl(fontsUrl)}`);
+  try {
+    if (shouldDownloadViaBrowser(fontsUrl)) {
+      const cookieHeader = isAnimeSanDdlHost(fontsUrl) ? getAnimeSanDdlCookieHeader(fontsUrl) : '';
+      const ok = await downloadViaBrowser(fontsUrl, fontsTemp, {
+        maxBytes: CLOUD_CAP_LIMITS.SUB_MAX_FILE_BYTES,
+        cookieHeader,
+      });
+      if (!ok) throw new Error('Browser font download failed');
+    } else {
+      await downloadFileToDisk(
+        fontsUrl,
+        fontsTemp,
+        { Referer: refererUrl },
+        { maxBytes: CLOUD_CAP_LIMITS.SUB_MAX_FILE_BYTES }
+      );
+    }
+    if (!fs.existsSync(fontsTemp)) return false;
+
+    fs.mkdirSync(fontsFolder, { recursive: true });
+    if (validateFileMagic(fontsTemp)?.isArchive) {
+      return extractArchive(fontsTemp, fontsFolder) === true;
+    }
+    return safeMoveFile(fontsTemp, path.join(fontsFolder, safeRemoteBaseName(fontsUrl))) === true;
+  } finally {
+    try { fs.rmSync(fontsTemp, { force: true }); } catch { }
+  }
+}
+
+function mergeFontsDirectory(srcFontsDir, stageDir) {
+  if (!fs.existsSync(srcFontsDir)) return;
+  let sourceRoot = srcFontsDir;
+  const topEntries = fs.readdirSync(sourceRoot, { withFileTypes: true });
+  if (topEntries.length === 1 && topEntries[0].isDirectory() && /^fonts?$/i.test(topEntries[0].name)) {
+    sourceRoot = path.join(sourceRoot, topEntries[0].name);
+  }
+  const existingFontDir = fs.readdirSync(stageDir, { withFileTypes: true })
+    .find(entry => entry.isDirectory() && /^fonts?$/i.test(entry.name));
+  const destFontsDir = path.join(stageDir, existingFontDir ? existingFontDir.name : 'Fonts');
+
+  const copyInto = (fromDir, toDir) => {
+    fs.mkdirSync(toDir, { recursive: true });
+    for (const entry of fs.readdirSync(fromDir, { withFileTypes: true })) {
+      const fromPath = path.join(fromDir, entry.name);
+      const safeEntryName = safeRemoteBaseName(entry.name, 'font');
+      const toPath = path.join(toDir, safeEntryName);
+      if (!isInsideDir(toPath, destFontsDir)) continue;
+      if (entry.isDirectory()) {
+        copyInto(fromPath, toPath);
+      } else if (!fs.existsSync(toPath)) {
+        fs.copyFileSync(fromPath, toPath);
+      }
+    }
+  };
+  copyInto(sourceRoot, destFontsDir);
+}
+
+/**
+ * Unpack an extracted archive and merge an accompanying fonts folder into a
+ * unified ZIP package. Fail-closed on refused archive extraction.
+ */
+export function bundleArchiveWithFontsFolder(archivePath, fontsFolder, workDir, outZipPath) {
+  const stageDir = path.join(workDir, `arc_fonts_stage_${Date.now()}`);
+  try {
+    if (extractArchive(archivePath, stageDir) !== true) {
+      return { refused: true, zipPath: null };
+    }
+    mergeFontsDirectory(fontsFolder, stageDir);
+    packFolderToZip(stageDir, outZipPath);
+    if (fs.existsSync(outZipPath) && fs.statSync(outZipPath).size > 100) {
+      return { refused: false, zipPath: outZipPath };
+    }
+    return { refused: false, zipPath: null };
+  } finally {
+    try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch { }
+  }
 }
 
 export async function downloadFileToDisk(url, destPath, headers = {}, options = {}) {
@@ -5354,7 +5433,10 @@ export async function checkTelegramChannels(existingClient = null) {
                 // https://evil.tld/?x=revivesubs.com must not inherit Revive's
                 // config (and its impersonation/cookie fetch path).
                 try {
-                  return new URL(url).hostname.toLowerCase() === new URL(s.base).hostname.toLowerCase();
+                  const host = new URL(url).hostname.toLowerCase();
+                  const baseHost = new URL(s.base).hostname.toLowerCase();
+                  return new URL(url).hostname.toLowerCase() === new URL(s.base).hostname.toLowerCase() ||
+                    (baseHost.startsWith('www.') && `www.${host}` === baseHost);
                 } catch { return false; }
               });
               // Joint REVIVE/Rhythm releases must not stop at REVIVE's interactive
@@ -5428,26 +5510,10 @@ export async function checkTelegramChannels(existingClient = null) {
                     const batchFontsUrl = pageData.videoLinks?.fonts;
                     if (batchFontsUrl && !isDriveFolderUrl(batchFontsUrl)) {
                       try {
-                        const fontsTemp = path.join(fansubWorkDir, `fonts_${Date.now()}`);
-                        console.log(`   📥 Downloading accompanying fonts bundle: ${redactUrl(batchFontsUrl)}`);
-                        if (shouldDownloadViaBrowser(batchFontsUrl)) {
-                          const ok = await downloadViaBrowser(batchFontsUrl, fontsTemp);
-                          if (!ok) throw new Error('Browser font download failed');
-                        } else {
-                          await downloadFileToDisk(batchFontsUrl, fontsTemp, { Referer: postPageUrl });
-                        }
                         const fontsFolder = path.join(fansubWorkDir, 'Fonts');
-                        fs.mkdirSync(fontsFolder, { recursive: true });
-                        let fontsReady = false;
-                        if (fs.existsSync(fontsTemp)) {
-                          if (validateFileMagic(fontsTemp)?.isArchive) {
-                            fontsReady = extractArchive(fontsTemp, fontsFolder) === true;
-                            try { fs.rmSync(fontsTemp, { force: true }); } catch { }
-                          } else {
-                            fontsReady = safeMoveFile(fontsTemp, path.join(fontsFolder, safeRemoteBaseName(batchFontsUrl))) === true;
-                          }
-                        }
+                        const fontsReady = await stageFontsFromUrl(batchFontsUrl, fontsFolder, fansubWorkDir, postPageUrl);
                         if (!fontsReady) {
+                          try { fs.rmSync(fontsFolder, { recursive: true, force: true }); } catch { }
                           console.warn('   ⚠️ Fonts archive refused; publishing subtitle batch without fonts bundle.');
                         } else {
                           // Unpack the batch at the workdir ROOT (the same shape
@@ -5504,7 +5570,8 @@ export async function checkTelegramChannels(existingClient = null) {
                     // 4 GiB ceiling.
                     dlOptions.maxBytes = CLOUD_CAP_LIMITS.CLOUD_FILE_MAX_BYTES;
                     if (shouldDownloadViaBrowser(directUrl)) {
-                      const ok = await downloadViaBrowser(directUrl, tempDest, { maxBytes: dlOptions.maxBytes });
+                      const cookieHeader = isAnimeSanDdlHost(directUrl) ? getAnimeSanDdlCookieHeader(directUrl) : '';
+                      const ok = await downloadViaBrowser(directUrl, tempDest, { maxBytes: dlOptions.maxBytes, cookieHeader });
                       if (!ok) throw new Error('Browser download failed');
                     } else {
                       await downloadFileToDisk(directUrl, tempDest, { Referer: postPageUrl }, dlOptions);
@@ -5512,56 +5579,55 @@ export async function checkTelegramChannels(existingClient = null) {
                     if (fs.existsSync(tempDest)) {
                       downloadedFilePath = tempDest;
                       const magic = validateFileMagic(tempDest);
-                      if (magic && !magic.isArchive && pageData.videoLinks?.fonts && !isDriveFolderUrl(pageData.videoLinks.fonts)) {
+                      if (magic && pageData.videoLinks?.fonts && !isDriveFolderUrl(pageData.videoLinks.fonts)) {
                         try {
-                          const fontsTemp = path.join(fansubWorkDir, `fonts_${Date.now()}`);
-                          console.log(`   📥 Downloading accompanying fonts bundle: ${redactUrl(pageData.videoLinks.fonts)}`);
-                          if (shouldDownloadViaBrowser(pageData.videoLinks.fonts)) {
-                            const ok = await downloadViaBrowser(pageData.videoLinks.fonts, fontsTemp);
-                            if (!ok) throw new Error('Browser font download failed');
-                          } else {
-                            await downloadFileToDisk(pageData.videoLinks.fonts, fontsTemp, { Referer: postPageUrl });
-                          }
-                          if (fs.existsSync(fontsTemp)) {
-                            const fontsFolder = path.join(fansubWorkDir, 'Fonts');
-                            fs.mkdirSync(fontsFolder, { recursive: true });
-                            let fontsReady = true;
-                            if (validateFileMagic(fontsTemp)?.isArchive) {
-                              fontsReady = extractArchive(fontsTemp, fontsFolder) === true;
-                              try { fs.rmSync(fontsTemp, { force: true }); } catch { }
+                          const fontsFolder = path.join(fansubWorkDir, 'Fonts');
+                          const fontsReady = await stageFontsFromUrl(pageData.videoLinks.fonts, fontsFolder, fansubWorkDir, postPageUrl);
+                          if (!fontsReady) {
+                            // The fonts archive was refused (unsafe entries,
+                            // symlinks, cap, ...). Do not package it — keep the
+                            // already-valid downloadedFilePath for release.
+                            try { fs.rmSync(fontsFolder, { recursive: true, force: true }); } catch { }
+                            console.warn(`   ⚠️ Fonts archive refused; publishing subtitle without fonts bundle.`);
+                          } else if (magic.isArchive) {
+                            const repacked = path.join(fansubWorkDir, 'release.zip');
+                            const bundled = bundleArchiveWithFontsFolder(tempDest, fontsFolder, fansubWorkDir, repacked);
+                            try { fs.rmSync(fontsFolder, { recursive: true, force: true }); } catch { }
+                            if (bundled.refused) {
+                              downloadedFilePath = null;
+                              try { fs.rmSync(tempDest, { force: true }); } catch { }
+                              console.warn(`   ⚠️ Subtitle archive extraction refused; not publishing raw archive.`);
+                            } else if (bundled.zipPath) {
+                              try { fs.rmSync(tempDest, { force: true }); } catch { }
+                              downloadedFilePath = bundled.zipPath;
+                              console.log(`   📦 Packaged subtitle archive + fonts into ZIP: ${logSafe(path.basename(bundled.zipPath))}`);
                             } else {
-                              fontsReady = safeMoveFile(fontsTemp, path.join(fontsFolder, safeRemoteBaseName(pageData.videoLinks.fonts))) === true;
+                              console.warn(`   ⚠️ Could not repack subtitle archive with fonts; publishing archive only.`);
                             }
-                            if (!fontsReady) {
-                              // The fonts archive was refused (unsafe entries,
-                              // symlinks, cap, ...). Do not package it — keep the
-                              // already-valid downloadedFilePath for release.
-                              console.warn(`   ⚠️ Fonts archive refused; publishing subtitle without fonts bundle.`);
-                            } else {
-                              // Name the sub file with its extension so the zip holds a recognizable subtitle.
-                              // The remote-controlled basename is decoded and sanitized before any move.
-                              const properSubPath = resolveSafeSubtitleDestination(directUrl, fansubWorkDir, magic.ext, pageData.fileName);
-                              let subtitleReady = false;
-                              if (properSubPath) {
-                                if (tempDest === properSubPath || safeMoveFile(tempDest, properSubPath)) {
-                                  // B1: keep downloadedFilePath in sync with the
-                                  // renamed file; downstream fallbacks are gated
-                                  // on this path and would otherwise be suppressed.
-                                  downloadedFilePath = properSubPath;
-                                  subtitleReady = true;
-                                } else {
-                                  console.warn(`   ⚠️ Could not rename downloaded subtitle; publishing subtitle without fonts bundle.`);
-                                }
+                          } else {
+                            // Name the sub file with its extension so the zip holds a recognizable subtitle.
+                            // The remote-controlled basename is decoded and sanitized before any move.
+                            const properSubPath = resolveSafeSubtitleDestination(directUrl, fansubWorkDir, magic.ext, pageData.fileName);
+                            let subtitleReady = false;
+                            if (properSubPath) {
+                              if (tempDest === properSubPath || safeMoveFile(tempDest, properSubPath)) {
+                                // B1: keep downloadedFilePath in sync with the
+                                // renamed file; downstream fallbacks are gated
+                                // on this path and would otherwise be suppressed.
+                                downloadedFilePath = properSubPath;
+                                subtitleReady = true;
                               } else {
-                                console.warn(`   ⚠️ Unsafe subtitle filename; publishing subtitle without fonts bundle.`);
+                                console.warn(`   ⚠️ Could not rename downloaded subtitle; publishing subtitle without fonts bundle.`);
                               }
-                              if (subtitleReady) {
-                                const repacked = path.join(fansubWorkDir, 'release.zip');
-                                packFolderToZip(fansubWorkDir, repacked);
-                                if (fs.existsSync(repacked) && fs.statSync(repacked).size > 100) {
-                                  downloadedFilePath = repacked;
-                                  console.log(`   📦 Packaged standalone subtitle + fonts into ZIP: ${logSafe(path.basename(repacked))}`);
-                                }
+                            } else {
+                              console.warn(`   ⚠️ Unsafe subtitle filename; publishing subtitle without fonts bundle.`);
+                            }
+                            if (subtitleReady) {
+                              const repacked = path.join(fansubWorkDir, 'release.zip');
+                              packFolderToZip(fansubWorkDir, repacked);
+                              if (fs.existsSync(repacked) && fs.statSync(repacked).size > 100) {
+                                downloadedFilePath = repacked;
+                                console.log(`   📦 Packaged standalone subtitle + fonts into ZIP: ${logSafe(path.basename(repacked))}`);
                               }
                             }
                           }

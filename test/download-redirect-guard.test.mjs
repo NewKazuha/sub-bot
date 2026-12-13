@@ -158,7 +158,9 @@ test('V3-g: an async validateUrl returning false is awaited (no fail-open)', asy
 test('V3-h: browser downloads are restricted to exact provider hosts', () => {
   assert.equal(shouldDownloadViaBrowser('https://ddl.rocks-team.net/file.ass'), true);
   assert.equal(shouldDownloadViaBrowser('https://subs.celestial-dragons.com/download.aspx?file=x&mac=y'), true);
+  assert.equal(shouldDownloadViaBrowser('https://ddl.anime-san.com/download.aspx?file=x&mac=y'), true);
   assert.equal(shouldDownloadViaBrowser('https://subs.celestial-dragons.com.evil.example/file.ass'), false);
+  assert.equal(shouldDownloadViaBrowser('https://ddl.anime-san.com.evil.example/file.ass'), false);
   assert.equal(shouldDownloadViaBrowser('https://ddl.rocks-team.net.evil.example/file.ass'), false);
   assert.equal(shouldDownloadViaBrowser('https://example.workers.dev/file.ass'), false);
   assert.equal(shouldDownloadViaBrowser('not a URL'), false);

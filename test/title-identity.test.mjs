@@ -359,3 +359,18 @@ test('saveTitleMap: atomic write (tmp+rename) and prunes expired negatives', asy
   assert.equal(disk[normalizeQuery('[Crunchyroll] Overgeared - 04')].negative, false);
   assert.ok(!fs.existsSync(`${MAP_FILE}.tmp`), 'tmp file must not survive the rename');
 });
+
+test('normalizeQuery strips en-dash/em-dash episodes and trailing END/Final markers without harming title END', () => {
+  assert.equal(
+    normalizeQuery('[Celestial-Dragons] Tempal – Item no Chikara – 12 END'),
+    'Tempal Item no Chikara'
+  );
+  assert.equal(
+    normalizeQuery('[Celestial-Dragons] Tempal - Item no Chikara - 01~12 END.7z'),
+    'Tempal Item no Chikara'
+  );
+  assert.equal(normalizeQuery('[Subs] Show 12 END'), 'Show');
+  assert.equal(normalizeQuery('[Subs] Show — 07 Final'), 'Show');
+  assert.equal(normalizeQuery('[Crunchyroll] Seraph of the End – 12'), 'Seraph of the End');
+  assert.equal(normalizeQuery("[Crunchyroll] Frieren: Beyond Journey's End - 01"), 'Frieren Beyond Journey s End');
+});

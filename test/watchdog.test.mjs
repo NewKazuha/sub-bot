@@ -94,9 +94,17 @@ test('watchdog leaves a running monitor alone', { skip: SKIP }, async () => {
   });
 });
 
-test('watchdog treats a fresh completed run as a healthy chain', { skip: SKIP }, async () => {
+test('watchdog treats a fresh completed run as a healthy chain using updated_at', { skip: SKIP }, async () => {
   const state = {
-    runs: [{ id: 12, status: 'completed', conclusion: 'success', created_at: isoMinutesAgo(2) }],
+    // Even if created_at was 28 min ago (a full 25m monitor window), updated_at
+    // 2 min ago means the chain step just finished and is healthy.
+    runs: [{
+      id: 12,
+      status: 'completed',
+      conclusion: 'success',
+      created_at: isoMinutesAgo(28),
+      updated_at: isoMinutesAgo(2),
+    }],
     dispatches: 0,
   };
   await withStubApi(state, async (api) => {
@@ -104,6 +112,26 @@ test('watchdog treats a fresh completed run as a healthy chain', { skip: SKIP },
     assert.equal(code, 0, out);
     assert.match(out, /chain looks healthy/);
     assert.equal(state.dispatches, 0);
+  });
+});
+
+test('watchdog immediately re-arms a fresh startup_failure without waiting stale_minutes', { skip: SKIP }, async () => {
+  const state = {
+    runs: [{
+      id: 18,
+      status: 'completed',
+      conclusion: 'startup_failure',
+      created_at: isoMinutesAgo(1),
+      updated_at: isoMinutesAgo(1),
+    }],
+    dispatches: 0,
+    afterDispatch: { id: 19, status: 'queued', conclusion: null, created_at: isoMinutesAgo(0), updated_at: isoMinutesAgo(0) },
+  };
+  await withStubApi(state, async (api) => {
+    const { code, out } = await runWatchdog({ GITHUB_API_URL: api, DRY_RUN: '0', STALE_MINUTES: '10' });
+    assert.equal(code, 0, out);
+    assert.match(out, /chain is dead \(startup_failure/);
+    assert.equal(state.dispatches, 1);
   });
 });
 

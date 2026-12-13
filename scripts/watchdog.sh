@@ -54,6 +54,11 @@ if ! command -v jq >/dev/null 2>&1; then
   exit 1
 fi
 
+if ! [[ "$STALE_MINUTES" =~ ^[0-9]+$ ]]; then
+  echo "::error::STALE_MINUTES must be a non-negative integer (got '${STALE_MINUTES}')"
+  exit 1
+fi
+
 auth=(-H "Authorization: token ${GH_PAT}" -H "Accept: application/vnd.github+json")
 
 # ---------------------------------------------------------------- read state
@@ -77,14 +82,17 @@ fi
 status=$(printf '%s' "$payload" | jq -r "${prefix}.status")
 conclusion=$(printf '%s' "$payload" | jq -r "${prefix}.conclusion")
 created=$(printf '%s' "$payload" | jq -r "${prefix}.created_at")
+updated=$(printf '%s' "$payload" | jq -r "${prefix}.updated_at")
 latest_id=$(printf '%s' "$payload" | jq -r "${prefix}.id")
 
 if [ "$status" = "null" ] || [ -z "$status" ]; then status="none"; fi
-if [ "$conclusion" = "null" ]; then conclusion="-"; fi
+if [ "$conclusion" = "null" ] || [ -z "$conclusion" ]; then conclusion="-"; fi
 if [ "$created" = "null" ]; then created=""; fi
+if [ "$updated" = "null" ]; then updated=""; fi
 if [ "$latest_id" = "null" ] || [ -z "$latest_id" ]; then latest_id="-"; fi
+finished="${updated:-$created}"
 
-echo "last run: id=${latest_id} status=${status} conclusion=${conclusion} created=${created:-none}"
+echo "last run: id=${latest_id} status=${status} conclusion=${conclusion} finished=${finished:-none}"
 
 # ---------------------------------------------------------------- decide
 case "$status" in
@@ -94,21 +102,21 @@ case "$status" in
     ;;
 esac
 
-if [ -z "$created" ]; then
+if [ -z "$finished" ]; then
   echo "no previous run of ${WORKFLOW} found — arming the chain"
 else
   now_s=$(date -u +%s)
-  if ! created_s=$(date -u -d "$created" +%s 2>/dev/null); then
-    echo "::error::could not parse created_at '${created}'"
+  if ! finished_s=$(date -u -d "$finished" +%s 2>/dev/null); then
+    echo "::error::could not parse finished timestamp '${finished}'"
     exit 1
   fi
-  age_min=$(( (now_s - created_s) / 60 ))
-  echo "last run age: ${age_min} min (stale after ${STALE_MINUTES} min)"
-  if [ "$age_min" -lt "$STALE_MINUTES" ]; then
+  age_min=$(( (now_s - finished_s) / 60 ))
+  echo "last run finished ${age_min} min ago (stale after ${STALE_MINUTES} min)"
+  if [ "$conclusion" = "success" ] && [ "$age_min" -lt "$STALE_MINUTES" ]; then
     echo "chain looks healthy — nothing to do"
     exit 0
   fi
-  echo "chain is dead: last run finished ${age_min} min ago and nothing is running"
+  echo "chain is dead (${conclusion}, finished ${age_min} min ago) and nothing is running"
 fi
 
 # ---------------------------------------------------------------- act

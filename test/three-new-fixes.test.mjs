@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import AdmZip from 'adm-zip';
+import SevenZip from '7zip-bin';
 
 import {
   CLOUD_CAP_LIMITS,
@@ -36,6 +38,13 @@ import {
   markEraiNonArabicCooldown,
   __resetEraiNonArabicCooldowns,
   getSafeTelegramFileName,
+  extractEpisodeNumber,
+  stripTrailingEpisodeMarker,
+  resolveEnglishTitleIfArabic,
+  formatCleanCaption,
+  bundleArchiveWithFontsFolder,
+  extractSubtitleAndFontsFromAnyFile,
+  listArchiveFiles,
 } from '../src/telegram-client.mjs';
 
 function makeTempDir(prefix) {
@@ -509,33 +518,35 @@ test('Erai non-Arabic cooldown bounds entries without .clear()', () => {
   assert.equal(isEraiNonArabicCooldownActive('tg_-1002084152036_11541', baseNow + 60_000), false);
 });
 
-test('getSafeTelegramFileName preserves Tougen Anki arc title, adds ellipsis below 60 chars/bytes, and never leaves trailing hyphen', () => {
+test('getSafeTelegramFileName preserves Tougen Anki arc title, caps cleanly below 60 chars/bytes without ellipsis, and never leaves trailing hyphen', () => {
   const full = getSafeTelegramFileName('[Crunchyroll] Tougen Anki: Nikko Kegon no Taki-hen - 09', '.ass');
   assert.equal(full, '[Crunchyroll] Tougen Anki Nikko Kegon no Taki-hen - 09.ass');
 
   const ultraLong = getSafeTelegramFileName('[Crunchyroll] Very Long Anime Title With An Extremely Extended Arc-hen - 09', '.ass');
   assert.ok(ultraLong.length < 60 && Buffer.byteLength(ultraLong, 'utf8') < 60, ultraLong);
   assert.equal(ultraLong.includes('- -'), false, `double hyphen must not appear: ${ultraLong}`);
-  assert.ok(ultraLong.includes('... - 09.ass'), ultraLong);
+  assert.equal(ultraLong.includes('...'), false, `ellipsis must not appear in filename: ${ultraLong}`);
+  assert.ok(ultraLong.endsWith(' - 09.ass'), ultraLong);
 
-  const exactHyphenCut = getSafeTelegramFileName(`[Crunchyroll] ${'A'.repeat(32)}-henx - 09`, '.ass');
-  assert.equal(exactHyphenCut, `[Crunchyroll] ${'A'.repeat(32)}... - 09.ass`);
+  const exactHyphenCut = getSafeTelegramFileName(`[Crunchyroll] ${'A'.repeat(35)}-henx - 09`, '.ass');
+  assert.equal(exactHyphenCut, `[Crunchyroll] ${'A'.repeat(35)} - 09.ass`);
 
   const diamond = getSafeTelegramFileName('[Crunchyroll] Diamond no Ace: Act II Second Season Part 2 - 08', '.ass');
-  assert.equal(diamond, '[Crunchyroll] Diamond no Ace Act II Second... - 08.ass');
+  assert.equal(diamond, '[Crunchyroll] Diamond no Ace Act II Second Season - 08.ass');
   assert.ok(Buffer.byteLength(diamond, 'utf8') < 60, diamond);
 
   const yozakura = getSafeTelegramFileName('[Disney+] Yozakura-san Chi no Daisakusen 2nd Season Part 2 - 08', '.ass');
-  assert.equal(yozakura, '[Disney+] Yozakura-san Chi no Daisakusen 2nd... - 08.ass');
+  assert.equal(yozakura, '[Disney+] Yozakura-san Chi no Daisakusen 2nd - 08.ass');
   assert.ok(Buffer.byteLength(yozakura, 'utf8') < 60, yozakura);
 
   const chitose = getSafeTelegramFileName('[Celestial-Dragons] Chitose-kun wa Ramune Bin no Naka Part 2 – 07', '.zip');
-  assert.equal(chitose, '[Celestial-Dragons] Chitose-kun wa Ramune Bin... – 07.zip');
+  assert.equal(chitose, '[Celestial-Dragons] Chitose-kun wa Ramune Bin no – 07.zip');
   assert.ok(chitose.length < 60 && Buffer.byteLength(chitose, 'utf8') < 60, chitose);
 
-  const longPrefixFallback = getSafeTelegramFileName(`[${'Team'.repeat(10)}] ShortTitle - 08`, '.ass');
+  const longPrefixFallback = getSafeTelegramFileName(`[${'Team'.repeat(11)}] ShortTitle - 08`, '.ass');
   assert.ok(Buffer.byteLength(longPrefixFallback, 'utf8') < 60, longPrefixFallback);
-  assert.ok(longPrefixFallback.endsWith('....ass'), longPrefixFallback);
+  assert.equal(longPrefixFallback.includes('...'), false, longPrefixFallback);
+  assert.ok(longPrefixFallback.endsWith('.ass'), longPrefixFallback);
 
   const ranma = getSafeTelegramFileName('[Netflix] Ranma 1/2 3rd Season - 09', '.ass');
   assert.equal(ranma, '[Netflix] Ranma ½ 3rd Season - 09.ass');
@@ -548,4 +559,71 @@ test('extractEpisodesFromText does not expand Part 2 - 08 or Cour 2 - 05 into ra
   assert.deepEqual(extractEpisodesFromText('[Disney+] Yozakura-san Chi no Daisakusen 2nd Season Part 2 - 08.ass'), ['8']);
   assert.deepEqual(extractEpisodesFromText('[CR] Diamond no Ace: Act II Second Season Part 2 - 08.ass'), ['8']);
   assert.deepEqual(extractEpisodesFromText('[Sub] Show Cour 2 - 05.ass'), ['5']);
+});
+
+test('extractEpisodeNumber and stripTrailingEpisodeMarker handle en-dash/em-dash and END/Final tags', () => {
+  const postTitle = '[Celestial-Dragons] Tempal – Item no Chikara – 12 END';
+  assert.equal(extractEpisodeNumber(postTitle), '12');
+  assert.equal(extractEpisodeNumber('[Team] Show — 07 Final'), '7');
+  assert.equal(extractEpisodeNumber('[Team] Show 12 [END]'), '12');
+  assert.equal(extractEpisodeNumber('[Team] Show 12 END'), '12');
+  assert.equal(extractEpisodeNumber('[Celestial-Dragons] Tempal - Item no Chikara - 01~12 END.7z'), '');
+
+  assert.equal(stripTrailingEpisodeMarker(postTitle), '[Celestial-Dragons] Tempal – Item no Chikara');
+  assert.equal(stripTrailingEpisodeMarker('[Team] Show — 07 Final'), '[Team] Show');
+  assert.equal(stripTrailingEpisodeMarker('[Team] Seraph of the End – 12'), '[Team] Seraph of the End');
+});
+
+test('12 END post resolved to 01~12 archive converts title cleanly to [01~12] and bundles external Fonts into ZIP', (t) => {
+  const workDir = makeTempDir('tempal-batch-');
+  t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
+
+  const subStage = path.join(workDir, 'subs_src');
+  fs.mkdirSync(subStage, { recursive: true });
+  const subPayload = makeFakeAss('TempFont', 'نص');
+  const innerAssNames = [];
+  for (let ep = 1; ep <= 12; ep++) {
+    const epStr = String(ep).padStart(2, '0');
+    const name = ep === 12
+      ? `[Celestial-Dragons] Tempal - Item no Chikara - ${epStr} END [1080p x265].ass`
+      : `[Celestial-Dragons] Tempal - Item no Chikara - ${epStr} [1080p x265].ass`;
+    fs.writeFileSync(path.join(subStage, name), subPayload, 'utf8');
+    innerAssNames.push(name);
+  }
+  const sevenZipPath = path.join(workDir, '[Celestial-Dragons] Tempal - Item no Chikara - 01~12 END.7z');
+  execFileSync(SevenZip.path7za, ['a', sevenZipPath, ...innerAssNames], { cwd: subStage, stdio: 'pipe' });
+
+  // External fonts archive extracted into Fonts/ with nested Fonts/ subdir
+  const fontsFolder = path.join(workDir, 'Fonts');
+  fs.mkdirSync(path.join(fontsFolder, 'Fonts'), { recursive: true });
+  fs.writeFileSync(path.join(fontsFolder, 'Fonts', 'CustomArabic.ttf'), Buffer.alloc(128, 1));
+
+  const outZip = path.join(workDir, 'release.zip');
+  const bundled = bundleArchiveWithFontsFolder(sevenZipPath, fontsFolder, workDir, outZip);
+  assert.equal(bundled.refused, false);
+  assert.equal(bundled.zipPath, outZip);
+
+  const innerFiles = listArchiveFiles(outZip);
+  assert.equal(innerFiles.filter(f => f.endsWith('.ass')).length, 12);
+  assert.ok(innerFiles.includes('Fonts/CustomArabic.ttf'), `expected Fonts/CustomArabic.ttf in ${innerFiles.join(', ')}`);
+
+  const postTitle = '[Celestial-Dragons] Tempal – Item no Chikara – 12 END';
+  const batchTitle = resolveEnglishTitleIfArabic(postTitle, [...innerFiles, outZip]);
+  assert.equal(batchTitle, '[Celestial-Dragons] Tempal – Item no Chikara [01~12]');
+
+  const extracted = extractSubtitleAndFontsFromAnyFile(outZip, workDir, false, false, batchTitle);
+  assert.ok(extracted && extracted.isArchive);
+  assert.equal(extracted.ext, '.zip');
+  assert.equal(extracted.resolvedTitle, '[Celestial-Dragons] Tempal – Item no Chikara [01~12]');
+
+  const finalEntries = listArchiveFiles(extracted.filePath);
+  assert.equal(finalEntries.filter(f => f.endsWith('.ass')).length, 12);
+  assert.ok(finalEntries.includes('Fonts/CustomArabic.ttf'));
+
+  const fileName = getSafeTelegramFileName(batchTitle, extracted.ext);
+  assert.equal(fileName, '[Celestial-Dragons] Tempal – Item no Chikara [01~12].zip');
+  assert.ok(fileName.length < 60 && Buffer.byteLength(fileName, 'utf8') < 60, fileName);
+
+  const caption = formatCleanCaption(batchTitle, extracted.isArchive, false);
+  assert.equal(caption, '[Celestial-Dragons] Tempal – Item no Chikara [01~12] [+Fonts]');
 });

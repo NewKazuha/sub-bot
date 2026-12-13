@@ -28,6 +28,11 @@ const {
   __resetCelestialIndexState,
   resolveCelestialSubtitleFromIndex,
   isCelestialHost,
+  resolveAnimeSanSubtitleFromIndex,
+  isAnimeSanHost,
+  isAnimeSanDdlHost,
+  getAnimeSanDdlCookieHeader,
+  __resetAnimeSanIndexState,
   __resetNegativeCache,
   __getNegativeCacheStats,
   __setNowImpl,
@@ -124,6 +129,7 @@ function installStub({ root = rootListing, s4 = s4Listing, calls = [], options =
 beforeEach(() => {
   __resetMugiWorkerState();
   __resetCelestialIndexState();
+  __resetAnimeSanIndexState();
   __resetNegativeCache();
 });
 
@@ -1347,6 +1353,389 @@ test('Celestial host matching rejects lookalike domains', () => {
   assert.equal(isCelestialHost('https://notcelestial-dragons.com/post'), false);
 });
 
+const ANIMESAN_POST_URL = 'https://www.anime-san.com/anime/street-fighter-ii-movie/';
+const ANIMESAN_SUB_DIR = 'https://ddl.anime-san.com/0%3A/%D8%A7%D9%84%D8%A3%D8%B9%D9%85%D8%A7%D9%84%20%D8%A7%D9%84%D9%85%D9%83%D8%AA%D9%85%D9%84%D8%A9/Street%20Fighter%20II/BD/Fonts%20%26%20Subs';
+const ANIMESAN_SUB_SIGNED = '/download.aspx?file=Street%20Fighter%20II.ass&expiry=1893456000&mac=SUB_SECRET';
+const ANIMESAN_FONT_SIGNED = '/download.aspx?file=Fonts.7z&expiry=1893456000&mac=FONT_SECRET';
+
+function animeSanSessionJar() {
+  return {
+    header: () => 'wordpress_logged_in_test=wp-secret',
+    headerFor: url => new URL(url).hostname === 'www.anime-san.com' ? 'wordpress_logged_in_test=wp-secret' : '',
+  };
+}
+
+function animeSanResponse({ status = 200, url, text = '', headers = {}, setCookies = [] } = {}) {
+  const normalized = Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]));
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    url,
+    headers: {
+      get: name => normalized[String(name).toLowerCase()] ?? null,
+      getSetCookie: () => setCookies,
+    },
+    text: async () => text,
+    body: { cancel: async () => { } },
+  };
+}
+
+function installAnimeSanStub({
+  files = [
+    { name: '[AnimeSan] Street Fighter II - The Animated Movie (1994) - 01 [BD 1080p x265 10bit FLAC].ass', link: ANIMESAN_SUB_SIGNED },
+    { name: 'Fonts.7z', link: ANIMESAN_FONT_SIGNED },
+  ],
+  subUrl = ANIMESAN_SUB_DIR,
+  restAcf = { softsub_and_hardsub: [{ sub_url: subUrl }] },
+  html = null,
+  bridgeStatus = 302,
+  bridgeLocation = ANIMESAN_SUB_DIR,
+  bridgeCookies = [
+    'ddl_session=ddl-secret; Domain=.anime-san.com; Path=/; HttpOnly; Secure',
+    'pmpro_visit=private; Path=/',
+    'cross_domain=must-not-leak; Domain=.evil.example; Path=/',
+  ],
+} = {}) {
+  __resetAnimeSanIndexState();
+  const calls = [];
+  const fetchImpl = async (url, options = {}) => {
+    calls.push({ url, options });
+    const target = new URL(url);
+    if (target.hostname === 'www.anime-san.com' && target.pathname.startsWith('/wp-json/wp/v2/anime')) {
+      const payload = [{
+        slug: 'street-fighter-ii-movie',
+        acf: restAcf,
+      }];
+      return animeSanResponse({ url, text: JSON.stringify(payload), headers: { 'content-type': 'application/json' } });
+    }
+    if (target.hostname === 'www.anime-san.com' && target.pathname.startsWith('/go-ddl/')) {
+      return animeSanResponse({
+        status: bridgeStatus,
+        url,
+        text: '',
+        headers: bridgeLocation ? { location: bridgeLocation } : {},
+        setCookies: bridgeCookies,
+      });
+    }
+    if (url === ANIMESAN_POST_URL && html !== null) {
+      return animeSanResponse({ url, text: html, headers: { 'content-type': 'text/html' } });
+    }
+    if (isAnimeSanDdlHost(url)) {
+      if (options.method === 'POST') {
+        return animeSanResponse({
+          url,
+          text: JSON.stringify({ data: { files } }),
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return animeSanResponse({ url, text: '<html>folder</html>', headers: { 'content-type': 'text/html' } });
+    }
+    throw new Error(`unexpected Anime-San URL: ${url}`);
+  };
+  return { calls, fetchImpl };
+}
+
+test('Anime-San resolver bridges the WordPress session and returns signed subtitle/font links', async () => {
+  const { calls, fetchImpl } = installAnimeSanStub();
+  const result = await resolveAnimeSanSubtitleFromIndex(
+    ANIMESAN_POST_URL,
+    '01',
+    '[AnimeSan] Street Fighter II: The Animated Movie [BD]',
+    { id: 'animesan', name: 'Anime-San', base: 'https://www.anime-san.com' },
+    { sessionJar: animeSanSessionJar(), fetchImpl, validateUrl: () => true },
+  );
+
+  assert.ok(result);
+  assert.equal(result.url, `https://ddl.anime-san.com${ANIMESAN_SUB_SIGNED}`);
+  assert.equal(result.fontsUrl, `https://ddl.anime-san.com${ANIMESAN_FONT_SIGNED}`);
+  assert.equal(result.fileName, '[AnimeSan] Street Fighter II - The Animated Movie (1994) - 01 [BD 1080p x265 10bit FLAC].ass');
+  assert.equal(result.folderName, 'Fonts & Subs');
+
+  const bridgeIndex = calls.findIndex(call => call.url.includes('/go-ddl/'));
+  const firstDdlIndex = calls.findIndex(call => isAnimeSanDdlHost(call.url));
+  assert.ok(bridgeIndex >= 0 && firstDdlIndex > bridgeIndex, 'DDL is contacted only after the session bridge');
+  assert.ok(calls[bridgeIndex].url.endsWith('/'), 'the bridge uses WordPress canonical trailing-slash form');
+  const listing = calls.find(call => isAnimeSanDdlHost(call.url) && call.options.method === 'POST');
+  assert.ok(listing);
+  assert.match(listing.options.headers.Cookie, /ddl_session=ddl-secret/);
+  assert.doesNotMatch(listing.options.headers.Cookie, /pmpro_visit|wordpress_logged_in_test|cross_domain/);
+  assert.match(getAnimeSanDdlCookieHeader(ANIMESAN_SUB_DIR), /ddl_session=ddl-secret/);
+});
+
+test('scrapePostPage routes Anime-San through DDL without scraping the protected blog HTML', async () => {
+  const { calls, fetchImpl } = installAnimeSanStub();
+  const pageData = await scrapePostPage(
+    ANIMESAN_POST_URL,
+    { id: 'animesan', name: 'Anime-San', base: 'https://www.anime-san.com' },
+    '01',
+    '[AnimeSan] Street Fighter II: The Animated Movie [BD]',
+    { sessionJar: animeSanSessionJar(), fetchImpl, validateUrl: () => true },
+  );
+  assert.ok(pageData);
+  assert.equal(pageData.source, 'animesan-ddl');
+  assert.equal(pageData.bestDownloadUrl, `https://ddl.anime-san.com${ANIMESAN_SUB_SIGNED}`);
+  assert.equal(pageData.videoLinks.directSub, pageData.bestDownloadUrl);
+  assert.equal(pageData.videoLinks.fonts, `https://ddl.anime-san.com${ANIMESAN_FONT_SIGNED}`);
+  assert.ok(calls.every(call => call.url !== ANIMESAN_POST_URL));
+});
+
+test('Anime-San resolver falls back to the authenticated work-page go-ddl link', async () => {
+  const pageLink = ANIMESAN_SUB_DIR.replace('https://ddl.anime-san.com', 'https://anime-san.com/go-ddl');
+  const { calls, fetchImpl } = installAnimeSanStub({
+    restAcf: [],
+    html: `<html><a href="${pageLink.replaceAll('&', '&amp;')}">ملفات الترجمة والخطوط</a></html>`,
+  });
+  const result = await resolveAnimeSanSubtitleFromIndex(
+    ANIMESAN_POST_URL,
+    '01',
+    'Street Fighter II',
+    { id: 'animesan', name: 'Anime-San', base: 'https://www.anime-san.com' },
+    { sessionJar: animeSanSessionJar(), fetchImpl, validateUrl: () => true },
+  );
+  assert.ok(result);
+  assert.equal(result.url, `https://ddl.anime-san.com${ANIMESAN_SUB_SIGNED}`);
+  const restIndex = calls.findIndex(call => call.url.includes('/wp-json/wp/v2/anime'));
+  const pageIndex = calls.findIndex(call => call.url === ANIMESAN_POST_URL);
+  const bridgeIndex = calls.findIndex(call => call.url.includes('/go-ddl/'));
+  assert.ok(restIndex >= 0 && pageIndex > restIndex && bridgeIndex > pageIndex);
+});
+
+test('Anime-San resolver accepts a manual WordPress cookie when password login needs verification', async t => {
+  const previous = process.env.ANIMESAN_COOKIE;
+  process.env.ANIMESAN_COOKIE = 'wordpress_logged_in_test=manual-secret; wordpress_sec_test=manual-sec';
+  t.after(() => {
+    if (previous === undefined) delete process.env.ANIMESAN_COOKIE;
+    else process.env.ANIMESAN_COOKIE = previous;
+  });
+  const { calls, fetchImpl } = installAnimeSanStub();
+  const result = await resolveAnimeSanSubtitleFromIndex(
+    ANIMESAN_POST_URL,
+    '01',
+    'Street Fighter II',
+    { id: 'animesan-manual-cookie-test', name: 'Anime-San', base: 'https://www.anime-san.com', user: '', pass: '' },
+    { fetchImpl, validateUrl: () => true },
+  );
+  assert.ok(result);
+  const bridge = calls.find(call => call.url.includes('/go-ddl/'));
+  assert.ok(bridge);
+  assert.match(bridge.options.headers.Cookie, /wordpress_logged_in_test=manual-secret/);
+  assert.match(bridge.options.headers.Cookie, /wordpress_sec_test=manual-sec/);
+});
+
+test('Anime-San resolver stops when go-ddl rejects the WordPress session', async () => {
+  const { calls, fetchImpl } = installAnimeSanStub({ bridgeStatus: 401, bridgeLocation: '', bridgeCookies: [] });
+  const result = await resolveAnimeSanSubtitleFromIndex(
+    ANIMESAN_POST_URL,
+    '01',
+    'Street Fighter II',
+    { id: 'animesan', name: 'Anime-San', base: 'https://www.anime-san.com' },
+    { sessionJar: animeSanSessionJar(), fetchImpl, validateUrl: () => true },
+  );
+  assert.equal(result, null);
+  assert.equal(calls.some(call => isAnimeSanDdlHost(call.url)), false, 'no DDL listing is attempted after a rejected bridge');
+});
+
+test('Anime-San resolver refuses a lookalike DDL host from REST metadata', async () => {
+  const { calls, fetchImpl } = installAnimeSanStub({ subUrl: 'https://ddl.anime-san.com.evil.example/0:/Fonts' });
+  const result = await resolveAnimeSanSubtitleFromIndex(
+    ANIMESAN_POST_URL,
+    '01',
+    'Street Fighter II',
+    { id: 'animesan', name: 'Anime-San', base: 'https://www.anime-san.com' },
+    { sessionJar: animeSanSessionJar(), fetchImpl, validateUrl: () => true },
+  );
+  assert.equal(result, null);
+  assert.equal(calls.some(call => call.url.includes('/go-ddl/')), false);
+});
+
+test('Anime-San resolver refuses ambiguous episode files when no episode is supplied', async () => {
+  const { fetchImpl } = installAnimeSanStub({
+    files: [
+      { name: 'Street Fighter II - 01.ass', link: ANIMESAN_SUB_SIGNED },
+      { name: 'Street Fighter II - 02.ass', link: ANIMESAN_SUB_SIGNED },
+      { name: 'Fonts.7z', link: ANIMESAN_FONT_SIGNED },
+    ],
+  });
+  const result = await resolveAnimeSanSubtitleFromIndex(
+    ANIMESAN_POST_URL,
+    null,
+    'Street Fighter II',
+    { id: 'animesan', name: 'Anime-San', base: 'https://www.anime-san.com' },
+    { sessionJar: animeSanSessionJar(), fetchImpl, validateUrl: () => true },
+  );
+  assert.equal(result, null);
+});
+
+test('Anime-San host matching rejects lookalike domains', () => {
+  assert.equal(isAnimeSanHost('https://www.anime-san.com/post'), true);
+  assert.equal(isAnimeSanHost('https://anime-san.com.evil.example/post'), false);
+  assert.equal(isAnimeSanDdlHost('https://ddl.anime-san.com/0:/Fonts'), true);
+  assert.equal(isAnimeSanDdlHost('https://ddl.anime-san.com.evil.example/0:/Fonts'), false);
+  assert.equal(isAnimeSanDdlHost('http://ddl.anime-san.com/0:/Fonts'), false);
+  assert.equal(isAnimeSanDdlHost('https://user:pass@ddl.anime-san.com/0:/Fonts'), false);
+  assert.equal(isAnimeSanDdlHost('https://ddl.anime-san.com:8443/0:/Fonts'), false);
+});
+
+test('Anime-San resolver matches apex anime-san.com links, follows apex go-ddl redirects, and isolates WP cookies from DDL', async t => {
+  const previous = process.env.ANIMESAN_COOKIE;
+  process.env.ANIMESAN_COOKIE = 'wordpress_logged_in_apex=apex-secret';
+  t.after(() => {
+    if (previous === undefined) delete process.env.ANIMESAN_COOKIE;
+    else process.env.ANIMESAN_COOKIE = previous;
+  });
+  const calls = [];
+  const apexPage = 'https://anime-san.com/anime/street-fighter-ii-movie/';
+  const fetchImpl = async (url, options = {}) => {
+    calls.push({ url, options });
+    const target = new URL(url);
+    if (target.hostname === 'www.anime-san.com' && target.pathname.startsWith('/wp-json/wp/v2/anime')) {
+      return animeSanResponse({ url, text: JSON.stringify([{ slug: 'street-fighter-ii-movie', acf: [] }]), headers: { 'content-type': 'application/json' } });
+    }
+    if (url === apexPage) {
+      return animeSanResponse({
+        url,
+        text: `<html><a href="${ANIMESAN_SUB_DIR.replace('https://ddl.anime-san.com', 'https://www.anime-san.com/go-ddl').replaceAll('&', '&amp;')}">Subs</a></html>`,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (target.pathname.startsWith('/go-ddl/')) {
+      if (target.hostname === 'www.anime-san.com') {
+        return animeSanResponse({
+          status: 302,
+          url,
+          headers: { location: `https://anime-san.com${target.pathname}` },
+        });
+      }
+      return animeSanResponse({
+        status: 302,
+        url,
+        headers: { location: ANIMESAN_SUB_DIR },
+        setCookies: ['ddl_session=apex-ddl; Domain=.anime-san.com; Path=/; HttpOnly; Secure'],
+      });
+    }
+    if (isAnimeSanDdlHost(url) && options.method === 'POST') {
+      return animeSanResponse({
+        url,
+        text: JSON.stringify({ data: { files: [{ name: 'Street Fighter II - 01.ass', link: ANIMESAN_SUB_SIGNED }] } }),
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return animeSanResponse({ url, text: '<html>ddl</html>', headers: { 'content-type': 'text/html' } });
+  };
+
+  const result = await resolveAnimeSanSubtitleFromIndex(
+    apexPage,
+    '01',
+    'Street Fighter II',
+    { id: `animesan-apex-${Date.now()}`, name: 'Anime-San', base: 'https://www.anime-san.com', user: '', pass: '' },
+    { fetchImpl, validateUrl: () => true },
+  );
+  assert.ok(result);
+  assert.equal(result.url, `https://ddl.anime-san.com${ANIMESAN_SUB_SIGNED}`);
+  const apexHtmlCall = calls.find(c => c.url === apexPage);
+  assert.match(apexHtmlCall.options.headers.Cookie, /wordpress_logged_in_apex=apex-secret/);
+  const apexBridgeCall = calls.find(c => c.url.startsWith('https://anime-san.com/go-ddl/'));
+  assert.ok(apexBridgeCall);
+  assert.match(apexBridgeCall.options.headers.Cookie, /wordpress_logged_in_apex=apex-secret/);
+  const ddlPost = calls.find(c => isAnimeSanDdlHost(c.url) && c.options.method === 'POST');
+  assert.match(ddlPost.options.headers.Cookie, /ddl_session=apex-ddl/);
+  assert.doesNotMatch(ddlPost.options.headers.Cookie, /wordpress_logged_in_apex/);
+});
+
+test('Anime-San supports standard WordPress wp-login.php fallback like Celestial without poisoning cache on missing creds', async t => {
+  const prev = process.env.ANIMESAN_COOKIE;
+  delete process.env.ANIMESAN_COOKIE;
+  t.after(() => {
+    if (prev === undefined) delete process.env.ANIMESAN_COOKIE;
+    else process.env.ANIMESAN_COOKIE = prev;
+  });
+
+  const siteNoCreds = { id: `animesan-nocreds-${Date.now()}`, name: 'Anime-San', base: 'https://www.anime-san.com', user: '', pass: '' };
+  const { fetchImpl: noCredsFetch } = installAnimeSanStub();
+  const miss = await resolveAnimeSanSubtitleFromIndex(ANIMESAN_POST_URL, '01', 'Street Fighter II', siteNoCreds, {
+    fetchImpl: noCredsFetch,
+    validateUrl: () => true,
+  });
+  assert.equal(miss, null);
+
+  // Missing creds must not have cached an empty jar under siteNoCreds.id
+  process.env.ANIMESAN_COOKIE = 'wordpress_logged_in_later=recovered';
+  const hitAfterCookie = await resolveAnimeSanSubtitleFromIndex(ANIMESAN_POST_URL, '01', 'Street Fighter II', siteNoCreds, {
+    fetchImpl: noCredsFetch,
+    validateUrl: () => true,
+  });
+  assert.ok(hitAfterCookie);
+  delete process.env.ANIMESAN_COOKIE;
+
+  // Now verify full WordPress wp-login.php GET + POST flow (like Celestial)
+  const calls = [];
+  const { fetchImpl: baseStub } = installAnimeSanStub();
+  const loginAwareFetch = async (url, options = {}) => {
+    calls.push({ url, method: options.method || 'GET', options });
+    if (url === 'https://www.anime-san.com/wp-login.php' && (!options.method || options.method === 'GET')) {
+      return animeSanResponse({
+        url,
+        text: '<form id="loginform"></form>',
+        setCookies: ['wordpress_test_cookie=WP%20Cookie%20check; Path=/'],
+      });
+    }
+    if (url === 'https://www.anime-san.com/wp-login.php' && options.method === 'POST') {
+      return animeSanResponse({
+        status: 302,
+        url,
+        setCookies: ['wordpress_logged_in_wp=wp-auth-ok; Path=/; HttpOnly; Secure'],
+      });
+    }
+    return baseStub(url, options);
+  };
+  const wpResult = await resolveAnimeSanSubtitleFromIndex(
+    ANIMESAN_POST_URL,
+    '01',
+    'Street Fighter II',
+    { id: `animesan-wplogin-${Date.now()}`, name: 'Anime-San', base: 'https://www.anime-san.com', user: 'botuser', pass: 'botpass' },
+    { fetchImpl: loginAwareFetch, validateUrl: () => true },
+  );
+  assert.ok(wpResult);
+  assert.ok(calls.some(c => c.url.endsWith('/wp-login.php') && c.method === 'POST'));
+  const ddlPost = calls.find(c => isAnimeSanDdlHost(c.url) && c.options.method === 'POST');
+  assert.match(ddlPost.options.headers.Cookie, /ddl_session=ddl-secret/);
+  assert.doesNotMatch(ddlPost.options.headers.Cookie, /wordpress_logged_in_wp/);
+});
+
+test('Anime-San invalidates cached DDL session on 401 listing response so next call re-bridges', async () => {
+  let listingCalls = 0;
+  let bridgeCalls = 0;
+  const { fetchImpl: baseStub } = installAnimeSanStub();
+  const fetchImpl = async (url, options = {}) => {
+    const target = new URL(url);
+    if (target.pathname.startsWith('/go-ddl/')) bridgeCalls++;
+    if (isAnimeSanDdlHost(url) && options.method === 'POST') {
+      listingCalls++;
+      if (listingCalls === 1) {
+        return animeSanResponse({ status: 401, url, text: '{"error":"expired"}' });
+      }
+    }
+    return baseStub(url, options);
+  };
+  const first = await resolveAnimeSanSubtitleFromIndex(
+    ANIMESAN_POST_URL,
+    '01',
+    'Street Fighter II',
+    { id: 'animesan', name: 'Anime-San', base: 'https://www.anime-san.com' },
+    { sessionJar: animeSanSessionJar(), fetchImpl, validateUrl: () => true },
+  );
+  assert.equal(first, null);
+  const second = await resolveAnimeSanSubtitleFromIndex(
+    ANIMESAN_POST_URL,
+    '01',
+    'Street Fighter II',
+    { id: 'animesan', name: 'Anime-San', base: 'https://www.anime-san.com' },
+    { sessionJar: animeSanSessionJar(), fetchImpl, validateUrl: () => true },
+  );
+  assert.ok(second);
+  assert.equal(bridgeCalls, 2, 'DDL session bridge must re-run after a 401 listing failure');
+});
+
 test('scrapePostPage ignores Blogger <article data-url> container and selects real directSub link', async () => {
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (url) => {
@@ -1390,4 +1779,44 @@ test('celestialBatchRange returns exactly the range celestialRangeMatch accepted
   assert.ok(match, 'the shared matcher must find the real range');
   assert.deepEqual(match.range, ['4', '5', '6'], 'the Part 2 - prefix is not a range');
   assert.deepEqual(ss.__celestialBatchRange(title), match.range, 'no second parser may shift the range');
+});
+
+test('Celestial resolver finds series folder and 01~12 END.7z + external fonts for en-dash 12 END post', async () => {
+  const batchArchiveLink = '/download.aspx?file=Tempal01-12.7z&expiry=1893456000&mac=TEMPAL7Z';
+  const fontsLink = '/download.aspx?file=%D8%A7%D9%84%D8%AE%D8%B7%D9%88%D8%B7.zip&expiry=1893456000&mac=TEMPALFONTS';
+  const { calls } = installCelestialStub({
+    seriesName: 'Tempal: Item no Chikara',
+    seriesFiles: [
+      { name: 'WEB', mimeType: 'application/vnd.google-apps.folder' },
+      { name: 'الخطوط.zip', mimeType: 'application/zip', link: fontsLink },
+    ],
+    webFiles: [
+      { name: '[Celestial-Dragons] Tempal - Item no Chikara - 01~12 END.7z', mimeType: 'application/x-7z-compressed', link: batchArchiveLink },
+    ],
+  });
+
+  const postTitle = '[Celestial-Dragons] Tempal – Item no Chikara – 12 END';
+  const resolved = await resolveCelestialSubtitleFromIndex(postTitle, '12');
+  assert.ok(resolved, 'expected folder + 01~12 END.7z match for 12 END post');
+  assert.equal(resolved.folderName, 'Tempal: Item no Chikara');
+  assert.equal(resolved.fileName, '[Celestial-Dragons] Tempal - Item no Chikara - 01~12 END.7z');
+  assert.equal(resolved.url, `https://subs.celestial-dragons.com${batchArchiveLink}`);
+  assert.equal(resolved.fontsUrl, `https://subs.celestial-dragons.com${fontsLink}`);
+
+  // Even when targetEp is omitted, en-dash "– 12 END" must NOT poison folder matching
+  __resetCelestialIndexState();
+  installCelestialStub({
+    seriesName: 'Tempal: Item no Chikara',
+    seriesFiles: [
+      { name: 'WEB', mimeType: 'application/vnd.google-apps.folder' },
+      { name: 'Fonts.zip', mimeType: 'application/zip', link: CELESTIAL_FONT_SIGNED },
+    ],
+    webFiles: [
+      { name: '[Celestial-Dragons] Tempal - Item no Chikara - 01~12 END.7z', mimeType: 'application/x-7z-compressed', link: batchArchiveLink },
+    ],
+  });
+  const resolvedWithoutEp = await resolveCelestialSubtitleFromIndex(postTitle, '');
+  assert.ok(resolvedWithoutEp, 'expected folder match even when targetEp is blank');
+  assert.equal(resolvedWithoutEp.fileName, '[Celestial-Dragons] Tempal - Item no Chikara - 01~12 END.7z');
+  assert.ok(calls.length > 0);
 });

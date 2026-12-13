@@ -574,6 +574,42 @@ export function isCelestialIndexHost(url) {
   }
 }
 
+const ANIMESAN_SITE_BASE = 'https://www.anime-san.com';
+const ANIMESAN_MAIN_HOSTS = new Set(['www.anime-san.com', 'anime-san.com']);
+const ANIMESAN_DDL_HOST = 'ddl.anime-san.com';
+const ANIMESAN_MAX_JSON_BYTES = 2_000_000;
+const ANIMESAN_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+
+function siteSiblingHosts(siteBase) {
+  try {
+    const host = new URL(siteBase).hostname.toLowerCase();
+    const bare = host.replace(/^www\./, '');
+    return new Set([host, bare, `www.${bare}`]);
+  } catch {
+    return null;
+  }
+}
+
+export function isAnimeSanHost(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === 'anime-san.com' || host.endsWith('.anime-san.com');
+  } catch {
+    return false;
+  }
+}
+
+export function isAnimeSanDdlHost(url) {
+  try {
+    const target = new URL(url);
+    return target.protocol === 'https:' &&
+      target.hostname.toLowerCase() === ANIMESAN_DDL_HOST &&
+      target.port === '' && !target.username && !target.password;
+  } catch {
+    return false;
+  }
+}
+
 export function __setCelestialFetchImpl(fn) {
   celestialFetchImpl = fn;
 }
@@ -596,7 +632,7 @@ function isCelestialFolderEntry(entry) {
 }
 
 function isPureCelestialFontName(name) {
-  return /(?:^|[_\s.\[\]-])fonts?(?=[_\s.\[\]-]|$)|(?:^|[_\s.\[\]-])خطوط(?=[_\s.\[\]-]|$)/i.test(name) && !/(?:sub|ترجم)/i.test(name);
+  return /(?:^|[_\s.\[\]-])fonts?(?=[_\s.\[\]-]|$)|(?:^|[_\s.\[\]-])(?:ال)?خطوط(?=[_\s.\[\]-]|$)/i.test(name) && !/(?:sub|ترجم)/i.test(name);
 }
 
 function celestialPeriodNumber(value) {
@@ -648,11 +684,17 @@ function celestialNormalizeTokens(input, targetEp = '') {
   // happened to save it. The shared matcher keeps "Part 2 - 07" / "Season 2 -
   // 07" / "S2 - 07" intact (period + episode, never a range).
   const rangeMatch = celestialRangeMatch(s);
+  const rangeFollowedByEnd = rangeMatch
+    ? /^\s*[-–—]?\s*(?:end|final)\b\s*$/i.test(s.slice(rangeMatch.index + rangeMatch.length))
+    : false;
   if (rangeMatch) {
     s = `${s.slice(0, rangeMatch.index)} ${s.slice(rangeMatch.index + rangeMatch.length)}`;
+    if (rangeFollowedByEnd) {
+      s = s.replace(/\s*[-–—]?\s*(?:end|final)\b\s*$/i, ' ');
+    }
   }
-  s = s.replace(/\bep(?:isode)?\s*\.?\s*\d{1,4}(?:v\d+)?\b/gi, ' ');
-  s = s.replace(/\bs\d{1,2}e(?:p(?:isode)?)?\s*\d{1,4}\b/gi, (_, season) => ` season${season} `);
+  s = s.replace(/\bep(?:isode)?\s*\.?\s*\d{1,4}(?:v\d+)?(?:\s+(?:end|final))?\b/gi, ' ');
+  s = s.replace(/\bs\d{1,2}e(?:p(?:isode)?)?\s*\d{1,4}(?:\s+(?:end|final))?\b/gi, (_, season) => ` season${season} `);
   s = s.replace(/\b(?:part|cour)\s*(\d{1,2}|ii|iii|iv|v|vi)\b/gi, (_, value) => {
     const number = celestialPeriodNumber(value);
     return number == null ? ' ' : ` part${number} `;
@@ -664,6 +706,11 @@ function celestialNormalizeTokens(input, targetEp = '') {
   });
   s = s.replace(/\b(\d{1,2})(?:st|nd|rd|th)\s+season\b/gi, (_, value) => ` season${Number(value)} `);
   s = s.replace(/\bs(\d{1,2})\b/gi, (_, value) => ` season${Number(value)} `);
+  // Strip trailing dash+episode ("– 12", "– 12 END") or bare "12 END" AFTER
+  // period markers compact so "Part 2"/"Season 2" stay intact while finale tags
+  // never poison series folder matching.
+  s = s.replace(/(?:\s+[-–—]\s*\d{1,4}(?:\s*v\d+)?(?:\s+(?:end|final))?|\s+\d{1,4}(?:\s*v\d+)?\s+(?:end|final))\s*$/i, ' ');
+  s = s.replace(/\b((?:part|season)\d{1,2})\s+(?:end|final)\s*$/i, '$1');
   s = s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ');
   const tokens = s.split(/\s+/).filter(Boolean);
   const epNorm = String(targetEp).replace(/^0+/, '') || (String(targetEp) === '0' ? '0' : '');
@@ -1255,8 +1302,9 @@ export function fetchHtmlWithImpersonation(url, cookieHeader = '') {
 class SessionJar {
   constructor() {
     this.cookies = new Map();
+    this.cookieMeta = new Map();
   }
-  absorb(res) {
+  absorb(res, responseUrl = '', allowedHosts = null) {
     let setCookies = [];
     if (typeof res.headers.getSetCookie === 'function') {
       setCookies = res.headers.getSetCookie() || [];
@@ -1264,21 +1312,101 @@ class SessionJar {
       setCookies = [res.headers.get('set-cookie')];
     }
     for (const line of setCookies) {
-      const [pair] = line.split(';');
+      const [pair, ...attributes] = line.split(';').map(part => part.trim());
       const eq = pair.indexOf('=');
-      if (eq > 0) this.cookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+      if (eq <= 0) continue;
+      const name = pair.slice(0, eq).trim();
+      const value = pair.slice(eq + 1).trim();
+      const attrs = new Map();
+      for (const attribute of attributes) {
+        const attrEq = attribute.indexOf('=');
+        if (attrEq > 0) attrs.set(attribute.slice(0, attrEq).toLowerCase(), attribute.slice(attrEq + 1));
+      }
+      const explicitDomain = String(attrs.get('domain') || '').replace(/^\./, '').toLowerCase();
+      let responseHost = '';
+      try { responseHost = new URL(responseUrl || res.url || '').hostname.toLowerCase(); } catch { }
+      let domain = explicitDomain;
+      let hostOnly = false;
+      let hosts = null;
+      if (!domain) {
+        domain = responseHost;
+        hostOnly = true;
+        if (allowedHosts?.has?.(responseHost)) hosts = allowedHosts;
+      } else if (!responseHost || (responseHost !== domain && !responseHost.endsWith(`.${domain}`))) {
+        continue;
+      }
+      const maxAge = Number(attrs.get('max-age'));
+      const expires = Date.parse(attrs.get('expires') || '');
+      this.cookies.set(name, value);
+      this.cookieMeta.set(name, {
+        domain,
+        hostOnly,
+        hosts,
+        path: String(attrs.get('path') || '/'),
+        secure: attrs.has('secure'),
+        expiresAt: Number.isFinite(maxAge) ? Date.now() + maxAge * 1000 : (Number.isFinite(expires) ? expires : 0),
+      });
     }
   }
   header() {
     return [...this.cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
   }
+  headerFor(targetUrl) {
+    let target;
+    try { target = new URL(targetUrl); } catch { return ''; }
+    const host = target.hostname.toLowerCase();
+    const requestPath = target.pathname || '/';
+    const now = Date.now();
+    const pairs = [];
+    for (const [name, value] of this.cookies) {
+      const meta = this.cookieMeta.get(name);
+      if (!meta?.domain) continue;
+      if (meta.hostOnly) {
+        const matchedHost = meta.hosts ? meta.hosts.has(host) : host === meta.domain;
+        if (!matchedHost) continue;
+      } else if (host !== meta.domain && !host.endsWith(`.${meta.domain}`)) {
+        continue;
+      }
+      if (meta.secure && target.protocol !== 'https:') continue;
+      if (meta.expiresAt && meta.expiresAt <= now) continue;
+      const cookiePath = meta.path || '/';
+      const pathMatches = cookiePath === '/' || requestPath === cookiePath ||
+        requestPath.startsWith(cookiePath.endsWith('/') ? cookiePath : `${cookiePath}/`);
+      if (pathMatches) pairs.push(`${name}=${value}`);
+    }
+    return pairs.join('; ');
+  }
 }
 
 const siteSessions = new Map();
 const SESSION_TTL = 2 * 60 * 60 * 1000; // Refresh session cookie every 2 hours
+const FAILED_LOGIN_RETRY_COOLDOWN = 5 * 60 * 1000;
 
-// G1: on the recovery path login GETs must not follow redirects — SessionJar.absorb is not domain-scoped, so a 3xx target's cookies would be absorbed and sent as Cookie to the page. Normal callers (undefined redirect) are byte-identical.
-async function ensureSiteSession(siteConfig, { redirect } = {}) {
+const MANUAL_COOKIE_SITES = [
+  { id: 'revive', match: 'revivesubs', env: 'REVIVE_COOKIE' },
+  { id: 'celestial', match: 'celestial-dragons', env: 'CELESTIAL_COOKIE' },
+  { id: 'animesan', match: 'anime-san', env: 'ANIMESAN_COOKIE' },
+];
+
+function applyManualCookies(jar, rawCookie, siteBase) {
+  const hosts = siteSiblingHosts(siteBase);
+  let domain = '';
+  try { domain = new URL(siteBase).hostname.toLowerCase(); } catch { }
+  for (const pair of String(rawCookie).split(';')) {
+    const eq = pair.indexOf('=');
+    if (eq <= 0) continue;
+    const name = pair.slice(0, eq).trim();
+    const value = pair.slice(eq + 1).trim();
+    if (!name) continue;
+    jar.cookies.set(name, value);
+    if (domain) {
+      jar.cookieMeta.set(name, { domain, hostOnly: true, hosts, path: '/', secure: true, expiresAt: 0 });
+    }
+  }
+}
+
+// G1: on the recovery path login GETs must not follow redirects — SessionJar.header() is not domain-scoped, so a 3xx target's cookies would be absorbed and sent as Cookie to the page. Normal callers (undefined redirect) are byte-identical.
+async function ensureSiteSession(siteConfig, { redirect, fetchImpl = fetchWithTimeout } = {}) {
   if (!siteConfig) return null;
   const now = Date.now();
   const cached = siteSessions.get(siteConfig.id);
@@ -1286,44 +1414,33 @@ async function ensureSiteSession(siteConfig, { redirect } = {}) {
     return cached.jar;
   }
   const jar = new SessionJar();
-  siteSessions.set(siteConfig.id, { jar, created: now });
 
-  // 0. Manual REVIVE_COOKIE from environment / GitHub Secrets
-  if (siteConfig.id === 'revive' || (siteConfig.base && siteConfig.base.includes('revivesubs'))) {
-    const rawCookie = process.env.REVIVE_COOKIE;
+  // 0. Manual cookies from environment / GitHub Secrets (bypasses Turnstile / reCAPTCHA / challenge)
+  const manualRule = MANUAL_COOKIE_SITES.find(rule =>
+    siteConfig.id === rule.id || (siteConfig.base && siteConfig.base.includes(rule.match))
+  );
+  if (manualRule) {
+    const rawCookie = process.env[manualRule.env];
     if (rawCookie) {
-      console.log(`   🔑 Using manual REVIVE_COOKIE for ${siteConfig.name}`);
-      for (const pair of rawCookie.split(';')) {
-        const eq = pair.indexOf('=');
-        if (eq > 0) jar.cookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
-      }
-      return jar;
-    }
-  }
-
-  // 0.1 Manual CELESTIAL_COOKIE from environment / GitHub Secrets (bypasses Google reCAPTCHA v3)
-  if (siteConfig.id === 'celestial' || (siteConfig.base && siteConfig.base.includes('celestial-dragons'))) {
-    const rawCookie = process.env.CELESTIAL_COOKIE;
-    if (rawCookie) {
-      console.log(`   🔑 Using manual CELESTIAL_COOKIE for ${siteConfig.name}`);
-      for (const pair of rawCookie.split(';')) {
-        const eq = pair.indexOf('=');
-        if (eq > 0) jar.cookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
-      }
+      console.log(`   🔑 Using manual ${manualRule.env} for ${siteConfig.name}`);
+      applyManualCookies(jar, rawCookie, siteConfig.base);
+      siteSessions.set(siteConfig.id, { jar, created: now });
       return jar;
     }
   }
 
   if (!siteConfig.user || !siteConfig.pass) return null;
 
+  const wpHosts = siteSiblingHosts(siteConfig.base);
+
   // 1. Check if site is Laravel / Custom Auth (e.g. Revive Subs)
   if (siteConfig.id === 'revive' || (siteConfig.base && siteConfig.base.includes('revivesubs'))) {
     try {
-      const getRes = await fetchWithTimeout(`${siteConfig.base}/login`, {
+      const getRes = await fetchImpl(`${siteConfig.base}/login`, {
         headers: { 'User-Agent': UA },
         ...(redirect ? { redirect } : {})
       });
-      jar.absorb(getRes);
+      jar.absorb(getRes, getRes.url || `${siteConfig.base}/login`, wpHosts);
       const html = await getRes.text();
       const $ = cheerio.load(html);
       const token = $('meta[name="csrf-token"]').attr('content') || $('input[name="_token"]').val();
@@ -1335,6 +1452,7 @@ async function ensureSiteSession(siteConfig, { redirect } = {}) {
       // still be readable) and let the caller try the next URL in a joint post.
       if ($('input[name="cf-turnstile-response"]').length) {
         console.warn(`Login to ${siteConfig.name} requires Cloudflare Turnstile; skipping automated login and using public pages only.`);
+        siteSessions.set(siteConfig.id, { jar, created: now });
         return jar;
       }
 
@@ -1344,7 +1462,7 @@ async function ensureSiteSession(siteConfig, { redirect } = {}) {
       params.append('password', siteConfig.pass);
       params.append('remember', 'on');
 
-      const postRes = await fetchWithTimeout(`${siteConfig.base}/login`, {
+      const postRes = await fetchImpl(`${siteConfig.base}/login`, {
         method: 'POST',
         headers: {
           'User-Agent': UA,
@@ -1355,21 +1473,24 @@ async function ensureSiteSession(siteConfig, { redirect } = {}) {
         body: params.toString(),
         redirect: 'manual'
       });
-      jar.absorb(postRes);
+      jar.absorb(postRes, postRes.url || `${siteConfig.base}/login`, wpHosts);
+      siteSessions.set(siteConfig.id, { jar, created: now });
       return jar;
     } catch (e) {
       console.warn(`Login to Laravel site ${siteConfig.name} failed:`, e.message);
+      siteSessions.set(siteConfig.id, { jar, created: now - SESSION_TTL + FAILED_LOGIN_RETRY_COOLDOWN });
       return jar;
     }
   }
 
   // 2. Standard WordPress Authentication (Rhythm, LazySano, Anime-San, Celestial)
+  let loggedIn = false;
   try {
-    const wpInit = await fetchWithTimeout(`${siteConfig.base}/wp-login.php`, {
+    const wpInit = await fetchImpl(`${siteConfig.base}/wp-login.php`, {
       headers: { 'User-Agent': UA },
       ...(redirect ? { redirect } : {})
     });
-    jar.absorb(wpInit);
+    jar.absorb(wpInit, wpInit.url || `${siteConfig.base}/wp-login.php`, wpHosts);
 
     const params = new URLSearchParams({
       log: siteConfig.user,
@@ -1380,7 +1501,7 @@ async function ensureSiteSession(siteConfig, { redirect } = {}) {
       redirect_to: `${siteConfig.base}/`
     });
 
-    const res = await fetchWithTimeout(`${siteConfig.base}/wp-login.php`, {
+    const res = await fetchImpl(`${siteConfig.base}/wp-login.php`, {
       method: 'POST',
       headers: {
         'User-Agent': UA,
@@ -1391,15 +1512,385 @@ async function ensureSiteSession(siteConfig, { redirect } = {}) {
       body: params.toString(),
       redirect: 'manual'
     });
-    jar.absorb(res);
-    const loggedIn = [...jar.cookies.keys()].some(name => /^wordpress_(?:sec_|logged_in_)/i.test(name));
+    jar.absorb(res, res.url || `${siteConfig.base}/wp-login.php`, wpHosts);
+    loggedIn = [...jar.cookies.keys()].some(name => /^wordpress_(?:sec_|logged_in_)/i.test(name));
     if (!loggedIn) {
       console.warn(`Login to WordPress site ${siteConfig.name} was not accepted; protected posts cannot be read.`);
     }
   } catch (e) {
     console.warn(`Login to WordPress site ${siteConfig.name} failed:`, e.message);
   }
+  const requiresAuth = siteConfig.id === 'animesan' || (siteConfig.base && siteConfig.base.includes('anime-san'));
+  if (!loggedIn && requiresAuth) {
+    siteSessions.set(siteConfig.id, { jar: null, created: now - SESSION_TTL + FAILED_LOGIN_RETRY_COOLDOWN });
+    return null;
+  }
+  siteSessions.set(siteConfig.id, {
+    jar,
+    created: loggedIn ? now : now - SESSION_TTL + FAILED_LOGIN_RETRY_COOLDOWN,
+  });
   return jar;
+}
+
+let animeSanFetchImpl = (...args) => globalThis.fetch(...args);
+const animeSanDdlSessions = new Map();
+
+export function __setAnimeSanFetchImpl(fn) {
+  animeSanFetchImpl = fn;
+}
+
+export function __resetAnimeSanIndexState() {
+  animeSanDdlSessions.clear();
+  animeSanFetchImpl = (...args) => globalThis.fetch(...args);
+}
+
+function mergeCookieHeaders(...headers) {
+  const cookies = new Map();
+  for (const header of headers) {
+    for (const pair of String(header || '').split(';')) {
+      const eq = pair.indexOf('=');
+      if (eq > 0) cookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+    }
+  }
+  return [...cookies.entries()].map(([name, value]) => `${name}=${value}`).join('; ');
+}
+
+function animeSanPostSlug(pageUrl) {
+  try {
+    const segment = new URL(pageUrl).pathname.split('/').filter(Boolean).pop() || '';
+    const slug = decodeURIComponent(segment).replace(/\.html?$/i, '');
+    return /^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(slug) ? slug : null;
+  } catch {
+    return null;
+  }
+}
+
+function animeSanSubtitleFolders(post) {
+  const groups = post?.acf?.softsub_and_hardsub;
+  const list = Array.isArray(groups) ? groups : (groups ? [groups] : []);
+  const folders = [];
+  const seen = new Set();
+  for (const group of list) {
+    const raw = group?.sub_url;
+    if (!isAnimeSanDdlHost(raw)) continue;
+    try {
+      const url = new URL(raw);
+      if (url.protocol !== 'https:' || url.username || url.password) continue;
+      const key = url.toString();
+      if (!seen.has(key)) {
+        seen.add(key);
+        folders.push(url);
+      }
+    } catch { }
+  }
+  return folders;
+}
+
+async function fetchAnimeSanPost(pageUrl, wpJar, options) {
+  const slug = animeSanPostSlug(pageUrl);
+  if (!slug) return null;
+  const restUrl = `${ANIMESAN_SITE_BASE}/wp-json/wp/v2/anime?slug=${encodeURIComponent(slug)}&_fields=slug,acf`;
+  const safe = await fetchSafe(restUrl, {
+    sourceUrl: restUrl,
+    headers: { Accept: 'application/json' },
+    cookieHeader: wpJar?.headerFor(restUrl) || '',
+    initialValidator: options.validateUrl,
+    lookup: options.lookup,
+    fetchImpl: options.fetchImpl,
+    timeoutMs: options.timeoutMs,
+    recovery: isRecoveryRedirectOption(options.redirect),
+    allowNonOk: true,
+  });
+  const res = safe?.response;
+  if (!res?.ok) {
+    if (res) {
+      try { await res.body?.cancel(); } catch { }
+      console.warn(`   ⚠️ Anime-San metadata returned HTTP ${res.status}`);
+    }
+    return null;
+  }
+  const declaredLength = Number(res.headers?.get?.('content-length'));
+  if (Number.isFinite(declaredLength) && declaredLength > ANIMESAN_MAX_JSON_BYTES) {
+    try { await res.body?.cancel(); } catch { }
+    return null;
+  }
+  const raw = await res.text();
+  if (Buffer.byteLength(raw, 'utf8') > ANIMESAN_MAX_JSON_BYTES) return null;
+  let posts;
+  try { posts = JSON.parse(raw); } catch { return null; }
+  if (!Array.isArray(posts)) return null;
+  return posts.find(post => post?.slug === slug) || null;
+}
+
+async function fetchAnimeSanHtmlFolders(pageUrl, wpJar, options) {
+  const safe = await fetchSafe(pageUrl, {
+    sourceUrl: pageUrl,
+    headers: { Accept: 'text/html' },
+    cookieHeader: wpJar?.headerFor(pageUrl) || '',
+    initialValidator: options.validateUrl,
+    lookup: options.lookup,
+    fetchImpl: options.fetchImpl,
+    timeoutMs: options.timeoutMs,
+    recovery: isRecoveryRedirectOption(options.redirect),
+    allowNonOk: true,
+  });
+  const res = safe?.response;
+  if (!res?.ok) {
+    if (res) {
+      try { await res.body?.cancel(); } catch { }
+      console.warn(`   ⚠️ Anime-San work page returned HTTP ${res.status}`);
+    }
+    return [];
+  }
+  const declaredLength = Number(res.headers?.get?.('content-length'));
+  if (Number.isFinite(declaredLength) && declaredLength > ANIMESAN_MAX_JSON_BYTES) {
+    try { await res.body?.cancel(); } catch { }
+    return [];
+  }
+  const html = await res.text();
+  if (Buffer.byteLength(html, 'utf8') > ANIMESAN_MAX_JSON_BYTES) return [];
+  const $ = cheerio.load(html);
+  const folders = [];
+  const seen = new Set();
+  for (const element of $('a[href]').toArray()) {
+    try {
+      const link = new URL($(element).attr('href'), pageUrl);
+      if (link.protocol !== 'https:' || link.port || link.username || link.password || !ANIMESAN_MAIN_HOSTS.has(link.hostname.toLowerCase())) continue;
+      if (!link.pathname.startsWith('/go-ddl/')) continue;
+      const ddl = new URL(`https://${ANIMESAN_DDL_HOST}/${link.pathname.slice('/go-ddl/'.length)}${link.search}`);
+      if (!isAnimeSanDdlHost(ddl.toString())) continue;
+      const key = ddl.toString();
+      if (!seen.has(key)) {
+        seen.add(key);
+        folders.push(ddl);
+      }
+    } catch { }
+  }
+  return folders;
+}
+
+async function ensureAnimeSanDdlSession(siteConfig, wpJar, directoryUrl, options) {
+  const cacheKey = 'animesan';
+  const cached = animeSanDdlSessions.get(cacheKey);
+  if (cached && Date.now() - cached.created < ANIMESAN_SESSION_TTL_MS) return cached;
+  if (!wpJar || !isAnimeSanDdlHost(directoryUrl)) return null;
+  if (isRecoveryRedirectOption(options.redirect)) {
+    throw typedRecoveryError(RECOVERY_CODES.FETCH_UNSAFE, 'Anime-San DDL session bridge refused on recovery path');
+  }
+
+  const directory = new URL(directoryUrl);
+  const directoryPath = directory.pathname.endsWith('/') ? directory.pathname : `${directory.pathname}/`;
+  const bridgeUrl = `${ANIMESAN_SITE_BASE}/go-ddl/${directoryPath.replace(/^\/+/, '')}${directory.search}`;
+  const ddlJar = new SessionJar();
+  const fetchImpl = options.fetchImpl || animeSanFetchImpl;
+  const timeoutMs = options.timeoutMs || HTTP_TIMEOUT_MS;
+  let currentUrl = bridgeUrl;
+  let previousUrl = options.sourcePageUrl || ANIMESAN_SITE_BASE;
+  let lastBridgeUrl = bridgeUrl;
+
+  for (let hop = 0; hop < 5; hop++) {
+    const target = new URL(currentUrl);
+    const isBridge = ANIMESAN_MAIN_HOSTS.has(target.hostname.toLowerCase()) && target.pathname.startsWith('/go-ddl/');
+    if (target.protocol !== 'https:' || target.port || target.username || target.password) return null;
+    if (!isBridge && !isAnimeSanDdlHost(target.toString())) return null;
+    let allowed = false;
+    try {
+      allowed = options.validateUrl
+        ? await options.validateUrl(currentUrl, currentUrl)
+        : await isAllowedMetaRefreshTarget(currentUrl, currentUrl, options.lookup || dnsLookup);
+    } catch { allowed = false; }
+    if (!allowed) return null;
+    if (isBridge) lastBridgeUrl = currentUrl;
+    const cookieHeader = isBridge
+      ? wpJar.headerFor(currentUrl)
+      : mergeCookieHeaders(wpJar.headerFor(currentUrl), ddlJar.headerFor(currentUrl));
+    const headers = { Accept: 'text/html,application/json', Referer: previousUrl };
+    if (cookieHeader) headers.Cookie = cookieHeader;
+    if (!isBridge) headers['X-Original-Referer'] = lastBridgeUrl;
+    let res;
+    try {
+      res = await fetchImpl(currentUrl, {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      console.warn(`   ⚠️ Anime-San DDL session bridge failed: ${logSafe(error.message)}`);
+      return null;
+    }
+    ddlJar.absorb(res, currentUrl);
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers?.get?.('location');
+      let nextUrl = null;
+      try { nextUrl = location ? new URL(location, currentUrl).toString() : null; } catch { }
+      try { await res.body?.cancel(); } catch { }
+      if (!nextUrl) return null;
+      const next = new URL(nextUrl);
+      const nextIsBridge = ANIMESAN_MAIN_HOSTS.has(next.hostname.toLowerCase()) && next.pathname.startsWith('/go-ddl/');
+      const nextIsDdl = isAnimeSanDdlHost(nextUrl);
+      if (next.protocol !== 'https:' || next.port || next.username || next.password) return null;
+      if (!nextIsBridge && !nextIsDdl) return null;
+      if (nextIsDdl && next.pathname === '/login') return null;
+      previousUrl = currentUrl;
+      currentUrl = nextUrl;
+      continue;
+    }
+    try { await res.body?.cancel(); } catch { }
+    if (!res.ok) {
+      console.warn(`   ⚠️ Anime-San DDL session bridge returned HTTP ${res.status}`);
+      return null;
+    }
+    const session = { wpJar, ddlJar, referer: lastBridgeUrl, created: Date.now() };
+    animeSanDdlSessions.set(cacheKey, session);
+    return session;
+  }
+  return null;
+}
+
+export function getAnimeSanDdlCookieHeader(targetUrl) {
+  const session = animeSanDdlSessions.get('animesan');
+  if (!session || !isAnimeSanDdlHost(targetUrl)) return '';
+  return mergeCookieHeaders(session.wpJar.headerFor(targetUrl), session.ddlJar.headerFor(targetUrl));
+}
+
+async function fetchAnimeSanListing(directoryUrl, session, options) {
+  const cookieHeader = mergeCookieHeaders(session.wpJar.headerFor(directoryUrl), session.ddlJar.headerFor(directoryUrl));
+  const safe = await fetchSafe(directoryUrl, {
+    sourceUrl: directoryUrl,
+    method: 'POST',
+    body: JSON.stringify({ page_token: null, page_index: 0 }),
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      Referer: session.referer,
+      'X-Original-Referer': session.referer,
+    },
+    cookieHeader,
+    initialValidator: options.validateUrl,
+    lookup: options.lookup,
+    fetchImpl: options.fetchImpl,
+    timeoutMs: options.timeoutMs,
+    recovery: isRecoveryRedirectOption(options.redirect),
+    allowNonOk: true,
+  });
+  const res = safe?.response;
+  if (!res?.ok) {
+    if (res) {
+      if (res.status === 401 || res.status === 403 || (res.status >= 300 && res.status < 400)) {
+        animeSanDdlSessions.delete('animesan');
+      }
+      try { await res.body?.cancel(); } catch { }
+      console.warn(`   ⚠️ Anime-San DDL listing returned HTTP ${res.status}`);
+    }
+    return null;
+  }
+  const declaredLength = Number(res.headers?.get?.('content-length'));
+  if (Number.isFinite(declaredLength) && declaredLength > ANIMESAN_MAX_JSON_BYTES) {
+    try { await res.body?.cancel(); } catch { }
+    return null;
+  }
+  const raw = await res.text();
+  if (Buffer.byteLength(raw, 'utf8') > ANIMESAN_MAX_JSON_BYTES) return null;
+  const json = JSON.parse(raw);
+  const files = json?.data?.files;
+  return Array.isArray(files) ? files : null;
+}
+
+function isPureAnimeSanFontName(name) {
+  return /(?:^|[_\s.\[\]-])fonts?(?=[_\s.\[\]-]|$)|(?:^|[_\s.\[\]-])خطوط(?=[_\s.\[\]-]|$)/i.test(name) && !/(?:sub|ترجم)/i.test(name);
+}
+
+function pickAnimeSanSubtitle(files, targetEp, batch) {
+  const candidates = files.filter(file =>
+    typeof file?.name === 'string' &&
+    /\.(?:ass|srt|zip|rar|7z)$/i.test(file.name) &&
+    !isPureAnimeSanFontName(file.name)
+  );
+  let matched = [];
+  if (targetEp != null && String(targetEp) !== '') {
+    matched = candidates.filter(file => matchesEpisode(file.name, String(targetEp)));
+  } else if (batch) {
+    const archives = candidates.filter(file => /\.(?:zip|rar|7z)$/i.test(file.name));
+    const batchArchives = archives.filter(file => /\b\d{1,4}\s*(?:~|–|—|-)\s*\d{1,4}\b|\bbatch\b|\bcomplete\b/i.test(file.name));
+    matched = batchArchives.length === 1 ? batchArchives : [];
+  } else {
+    matched = candidates.length === 1 ? candidates : [];
+  }
+  if (!matched.length) return null;
+  for (const extension of ['ass', 'srt', 'zip', 'rar', '7z']) {
+    const extensionMatches = matched.filter(file => new RegExp(`\\.${extension}$`, 'i').test(file.name));
+    if (extensionMatches.length === 1) return extensionMatches[0];
+  }
+  return matched.length === 1 ? matched[0] : null;
+}
+
+function pickAnimeSanFont(files) {
+  const fonts = files.filter(file =>
+    typeof file?.name === 'string' &&
+    /\.(?:zip|rar|7z|ttf|otf)$/i.test(file.name) &&
+    isPureAnimeSanFontName(file.name)
+  );
+  const archives = fonts.filter(file => /\.(?:zip|rar|7z)$/i.test(file.name));
+  return archives.length === 1 ? archives[0] : (fonts.length === 1 ? fonts[0] : null);
+}
+
+export async function resolveAnimeSanSubtitleFromIndex(pageUrl, targetEp = null, releaseTitle = '', siteConfig = null, options = {}) {
+  try {
+    const config = siteConfig || {
+      id: 'animesan',
+      name: 'Anime-San',
+      base: ANIMESAN_SITE_BASE,
+      user: process.env.ANIMESAN_USER || '',
+      pass: process.env.ANIMESAN_PASS || '',
+    };
+    const wpJar = options.sessionJar || await ensureSiteSession(config, {
+      redirect: options.redirect,
+      fetchImpl: options.loginFetchImpl || options.fetchImpl,
+    });
+    const post = await fetchAnimeSanPost(pageUrl, wpJar, options);
+    let folders = post ? animeSanSubtitleFolders(post) : [];
+    if (!folders.length) folders = await fetchAnimeSanHtmlFolders(pageUrl, wpJar, options);
+    if (!folders.length) {
+      console.warn(`   ⚠️ Anime-San metadata has no DDL subtitle folder for ${logSafe(releaseTitle || pageUrl)}`);
+      return null;
+    }
+    if (!wpJar) {
+      console.warn('   ⚠️ Anime-San DDL requires the main-site session; configure ANIMESAN_COOKIE or ANIMESAN_USER and ANIMESAN_PASS.');
+      return null;
+    }
+
+    const matches = [];
+    for (const folder of folders) {
+      const directoryUrl = folder.toString();
+      const session = await ensureAnimeSanDdlSession(config, wpJar, directoryUrl, options);
+      if (!session) continue;
+      const files = await fetchAnimeSanListing(directoryUrl, session, options);
+      if (!files) continue;
+      const subtitle = pickAnimeSanSubtitle(files, targetEp, options.batch === true);
+      if (!subtitle) continue;
+      const font = pickAnimeSanFont(files);
+      matches.push({
+        url: goIndexEntryUrl(directoryUrl, subtitle),
+        fontsUrl: font ? goIndexEntryUrl(directoryUrl, font) : null,
+        fileName: subtitle.name,
+        folderName: (() => {
+          try { return decodeURIComponent(folder.pathname.split('/').filter(Boolean).pop() || ''); } catch { return ''; }
+        })(),
+      });
+    }
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1 && matches.every(match => match.url === matches[0].url && match.fontsUrl === matches[0].fontsUrl)) {
+      return matches[0];
+    }
+    console.warn(`   ⚠️ Anime-San DDL: no unambiguous subtitle for ${logSafe(releaseTitle || pageUrl)} ep ${logSafe(targetEp ?? '')}`);
+    return null;
+  } catch (error) {
+    if (recoveryFatalCodeFor(error)) throw error;
+    console.warn(`   ⚠️ Anime-San DDL resolver failed: ${logSafe(error.message)}`);
+    return null;
+  }
 }
 
 const IGNORED_DOMAINS = [
@@ -1963,6 +2454,50 @@ export async function scrapePostPage(pageUrl, siteConfig = null, targetEp = null
     };
   }
 
+  if (isAnimeSanHost(pageUrl)) {
+    let effectiveTitle = releaseTitle;
+    if (!effectiveTitle) {
+      const segment = new URL(pageUrl).pathname.split('/').filter(Boolean).pop() || '';
+      try { effectiveTitle = decodeURIComponent(segment.replace(/[-_]/g, ' ')); } catch { effectiveTitle = segment.replace(/[-_]/g, ' '); }
+    }
+    const effectiveEp = targetEp ?? (pageUrl.match(/[-_](\d{1,4})(?:\.html)?\/?(?:[?#]|$)/)?.[1] ?? null);
+    const resolved = await resolveAnimeSanSubtitleFromIndex(pageUrl, effectiveEp, effectiveTitle, siteConfig, {
+      redirect: options.redirect,
+      validateUrl: options.validateUrl,
+      lookup: options.lookup,
+      fetchImpl: options.fetchImpl,
+      sessionJar: options.sessionJar,
+      timeoutMs: options.timeoutMs,
+      batch: options.batch,
+      sourcePageUrl: pageUrl,
+    });
+    if (!resolved) {
+      console.warn(`   ⚠️ Anime-San DDL fallback found no subtitle for ${pageUrl}`);
+      return null;
+    }
+    return {
+      title: effectiveTitle,
+      pageUrl,
+      bestDownloadUrl: resolved.url,
+      fileName: resolved.fileName,
+      source: 'animesan-ddl',
+      videoLinks: {
+        directSub: resolved.url,
+        fonts: resolved.fontsUrl,
+        top4top: null,
+        mediafire: null,
+        mega: null,
+        drive: null,
+        proton: null,
+        pixeldrain: null,
+        torrent: null,
+        buzzheavier: null,
+        hevc: null,
+        h264: null
+      }
+    };
+  }
+
   // P1-1b: a URL that was already fetched and found to have NO download link
   // is answered from the negative cache — with NO network request at all —
   // until its entry expires. This is what stops the same pages from being
@@ -2034,7 +2569,7 @@ export async function scrapePostPage(pageUrl, siteConfig = null, targetEp = null
   }
 
   let cookieHeader = '';
-  if (siteConfig && (siteConfig.user || process.env.REVIVE_COOKIE || process.env.CELESTIAL_COOKIE)) {
+  if (siteConfig && (siteConfig.user || process.env.REVIVE_COOKIE || process.env.CELESTIAL_COOKIE || process.env.ANIMESAN_COOKIE)) {
     const jar = await ensureSiteSession(siteConfig, { redirect: options.redirect });
     if (jar) cookieHeader = jar.header();
   }

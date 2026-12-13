@@ -140,15 +140,18 @@ export function normalizeQuery(rawTitle) {
   // normalizes to "Suikoden The Anime S01" — a query that matches nothing and
   // gets cached as a negative, which is what produced the Suikoden duplicate
   // on 2026-10-21 (and poisoned ~24 real titles in the cache).
-  s = s.replace(/\bS\d{1,2}\b(?=\s*(?:[-~–]\s*\d|\s*$))/gi, ' ');
+  s = s.replace(/\bS\d{1,2}\b(?=\s*(?:[-~–—]\s*\d|\s*$))/gi, ' ');
   // 7. strip "ep 04" / "episode 4" / "e04" forms
-  s = s.replace(/\b(ep(isode)?|e)\s*\.?\s*\d{1,4}(v\d+)?\b/gi, ' ');
-  // 8. strip trailing episode forms " - 04"
-  s = s.replace(/\s*-\s*\d{1,4}(v\d+)?\b/g, ' ');
-  // 9. strip versioned numbers "04v2"
+  s = s.replace(/\b(ep(isode)?|e)\s*\.?\s*\d{1,4}(v\d+)?(?:\s+(?:end|final))?\b/gi, ' ');
+  // 8. strip batch ranges "01 - 12" / "01 ~ 12" / "01~12 END" BEFORE single "- 04"
+  //    so " - 01~12 END" doesn't lose "01" and leave "~12 END" orphaned
+  s = s.replace(/\b\d{1,4}\s*[-~–—]\s*\d{1,4}(?:\s+(?:end|final))?\b/gi, ' ');
+  // 9. strip trailing episode forms " - 04" / " – 12 END"
+  s = s.replace(/\s*[-–—]\s*\d{1,4}(v\d+)?(?:\s+(?:end|final))?\b/gi, ' ');
+  // 10. strip versioned numbers "04v2"
   s = s.replace(/\b\d{1,4}v\d+\b/gi, ' ');
-  // 10. strip batch ranges "01 - 12" / "01 ~ 12"
-  s = s.replace(/\b\d{1,4}\s*[-~]\s*\d{1,4}\b/g, ' ');
+  // 10b. strip bare trailing "12 END" / "12 Final"
+  s = s.replace(/\s+\d{1,4}(v\d+)?\s+(?:end|final)\b\s*$/gi, ' ');
   // 11. strip years
   s = s.replace(/\b(19|20)\d{2}\b/g, ' ');
   // 12. strip season/part/cour words

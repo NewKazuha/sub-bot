@@ -126,6 +126,7 @@ jobs:
           REVIVE_COOKIE: ${{ secrets.REVIVE_COOKIE }}
           ANIMESAN_USER: ${{ secrets.ANIMESAN_USER }}
           ANIMESAN_PASS: ${{ secrets.ANIMESAN_PASS }}
+          ANIMESAN_COOKIE: ${{ secrets.ANIMESAN_COOKIE }}
           # A recovery spec is a one-shot pass (0); a normal dispatch/cron is
           # the 25-minute continuous window. The value is read ONLY from
           # process.env by the app — never interpolated inside a run: block.
