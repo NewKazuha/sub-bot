@@ -36,6 +36,25 @@ async function withStubApi(state, fn) {
       res.end(JSON.stringify({ total_count: state.runs.length, workflow_runs: state.runs }));
       return;
     }
+    if (req.method === 'GET' && /^\/repos\/o\/r\/actions\/runs\/\d+\/jobs/.test(url)) {
+      const id = Number(url.match(/^\/repos\/o\/r\/actions\/runs\/(\d+)\/jobs/)[1]);
+      const jobs = (state.jobsByRun && state.jobsByRun[id]) || [];
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ total_count: jobs.length, jobs }));
+      return;
+    }
+    if (req.method === 'POST' && /^\/repos\/o\/r\/actions\/runs\/\d+\/cancel$/.test(url)) {
+      const id = Number(url.match(/^\/repos\/o\/r\/actions\/runs\/(\d+)\/cancel$/)[1]);
+      state.cancellations = (state.cancellations || 0) + 1;
+      const run = state.runs.find((r) => r.id === id);
+      if (run) {
+        run.status = 'completed';
+        run.conclusion = 'cancelled';
+      }
+      res.writeHead(202, { 'content-type': 'application/json' });
+      res.end('{}');
+      return;
+    }
     if (req.method === 'GET' && url.startsWith('/repos/o/r/actions/runs/')) {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(state.runs[0]));
@@ -91,6 +110,76 @@ test('watchdog leaves a running monitor alone', { skip: SKIP }, async () => {
     assert.equal(code, 0, out);
     assert.match(out, /monitor is alive \(in_progress\)/);
     assert.equal(state.dispatches, 0);
+  });
+});
+
+test('watchdog re-arms the monitor when a queued run has no jobs for too long', { skip: SKIP }, async () => {
+  const state = {
+    runs: [{ id: 20, status: 'queued', conclusion: null, created_at: isoMinutesAgo(20), updated_at: isoMinutesAgo(20) }],
+    jobsByRun: { 20: [] },
+    dispatches: 0,
+    cancellations: 0,
+    afterDispatch: { id: 21, status: 'queued', conclusion: null, created_at: isoMinutesAgo(0), updated_at: isoMinutesAgo(0) },
+  };
+  await withStubApi(state, async (api) => {
+    const { code, out } = await runWatchdog({ GITHUB_API_URL: api, DRY_RUN: '0', STUCK_QUEUED_MINUTES: '15' });
+    assert.equal(code, 0, out);
+    assert.match(out, /queued run 20 has no jobs after \d+ min \(stuck after 15 min\)/);
+    assert.match(out, /cancelled stuck queued run 20/);
+    assert.match(out, /new run: id=21 status=queued/);
+    assert.equal(state.cancellations, 1);
+    assert.equal(state.dispatches, 1);
+  });
+});
+
+test('watchdog leaves a freshly queued run alone even without a job yet', { skip: SKIP }, async () => {
+  const state = {
+    runs: [{ id: 22, status: 'queued', conclusion: null, created_at: isoMinutesAgo(2), updated_at: isoMinutesAgo(2) }],
+    jobsByRun: { 22: [] },
+    dispatches: 0,
+    cancellations: 0,
+  };
+  await withStubApi(state, async (api) => {
+    const { code, out } = await runWatchdog({ GITHUB_API_URL: api, DRY_RUN: '1', STUCK_QUEUED_MINUTES: '15' });
+    assert.equal(code, 0, out);
+    assert.match(out, /monitor is alive \(queued, no job yet, \d+ min < 15 min\)/);
+    assert.equal(state.dispatches, 0);
+    assert.equal(state.cancellations || 0, 0);
+  });
+});
+
+test('watchdog leaves a queued run that already has a job alone', { skip: SKIP }, async () => {
+  const state = {
+    runs: [{ id: 23, status: 'queued', conclusion: null, created_at: isoMinutesAgo(30), updated_at: isoMinutesAgo(30) }],
+    jobsByRun: { 23: [{ id: 230, status: 'queued' }] },
+    dispatches: 0,
+    cancellations: 0,
+  };
+  await withStubApi(state, async (api) => {
+    const { code, out } = await runWatchdog({ GITHUB_API_URL: api, DRY_RUN: '0', STUCK_QUEUED_MINUTES: '15' });
+    assert.equal(code, 0, out);
+    assert.match(out, /monitor is alive \(queued, 1 job\(s\)\)/);
+    assert.equal(state.dispatches, 0);
+    assert.equal(state.cancellations || 0, 0);
+  });
+});
+
+test('watchdog does not treat a queued run as stuck while another run is in progress', { skip: SKIP }, async () => {
+  const state = {
+    runs: [
+      { id: 25, status: 'queued', conclusion: null, created_at: isoMinutesAgo(20), updated_at: isoMinutesAgo(20) },
+      { id: 24, status: 'in_progress', conclusion: null, created_at: isoMinutesAgo(21), updated_at: isoMinutesAgo(21) },
+    ],
+    jobsByRun: { 25: [] },
+    dispatches: 0,
+    cancellations: 0,
+  };
+  await withStubApi(state, async (api) => {
+    const { code, out } = await runWatchdog({ GITHUB_API_URL: api, DRY_RUN: '0', STUCK_QUEUED_MINUTES: '15' });
+    assert.equal(code, 0, out);
+    assert.match(out, /another run is in_progress; queued run 25 is waiting for it/);
+    assert.equal(state.dispatches, 0);
+    assert.equal(state.cancellations || 0, 0);
   });
 });
 

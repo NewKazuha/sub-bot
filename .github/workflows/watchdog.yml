@@ -9,6 +9,9 @@ name: Monitor Watchdog
 #
 # This workflow is that missing fallback: an independent trigger in its own
 # concurrency group that re-arms the monitor whenever the last run is stale.
+# It also recovers a run stuck in `queued` with no jobs for too long (observed
+# 2026-12-20: a chained run stayed queued for 50+ min without ever creating a
+# job, and had to be cancelled and re-dispatched by hand).
 
 on:
   schedule:
@@ -26,6 +29,10 @@ on:
         description: 'Age in minutes after which a completed run means the chain is dead'
         required: false
         default: '10'
+      stuck_queued_minutes:
+        description: 'Age in minutes after which a queued run with no job (and no other run in progress) is treated as stuck and re-armed'
+        required: false
+        default: '15'
 
 concurrency:
   group: anime-sub-watchdog
@@ -54,5 +61,6 @@ jobs:
           REPO: ${{ github.repository }}
           WORKFLOW: bot-monitor.yml
           STALE_MINUTES: ${{ github.event_name == 'workflow_dispatch' && inputs.stale_minutes || '10' }}
+          STUCK_QUEUED_MINUTES: ${{ github.event_name == 'workflow_dispatch' && inputs.stuck_queued_minutes || '15' }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '1' || '0' }}
         run: bash scripts/watchdog.sh
