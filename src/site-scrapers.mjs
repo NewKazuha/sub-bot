@@ -2741,6 +2741,19 @@ export async function scrapePostPage(pageUrl, siteConfig = null, targetEp = null
   const subExplicitRegex = /(?:ملف\s*(?:الترجمة|الترجمات|الخطوط)|(?:الترجمة|الترجمات)\s*(?:و\s*الخطوط)?|(?:الخطوط)\s*و\s*(?:الترجمة|الترجمات)|subtitles?)/i;
   const subHeadingRegex = /(?:ملف(?:ات)?\s*(?:الترجمة|الترجمات)(?:\s*و\s*الخطوط)?|(?:الترجمة|الترجمات)\s*و?\s*الخطوط|ملف\s*الخطوط|soft\s*sub|subtitles?)/i;
   const actionButtonRegex = /^(?:هنا|اضغط\s*هنا|إضغط\s*هنا|اضغط|إضغط|التحميل|تحميل|تنزيل|download|direct|ddl)$/i;
+  // A Nyaa SEARCH or VIEW page is HTML, not a `.torrent` file: feeding it to
+  // the torrent sink failed every cycle with "Download returned HTML instead
+  // of a file". Only accept a real torrent file (or Nyaa's direct download).
+  const isDirectTorrentFileUrl = (raw) => {
+    try {
+      const parsed = new URL(String(raw));
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+      if (/\.torrent$/i.test(parsed.pathname)) return true;
+      return /^(?:www\.)?nyaa\.si$/i.test(parsed.hostname) && /^\/download\/\d+\/?$/i.test(parsed.pathname);
+    } catch {
+      return false;
+    }
+  };
 
   let directSubLink = null;
 
@@ -2858,6 +2871,7 @@ export async function scrapePostPage(pageUrl, siteConfig = null, targetEp = null
   let proton = null;
   let pixeldrain = null;
   let torrent = null;
+  let subdl = null;
   let buzzheavier = null;
   let hevcLink = null;
   let h264Link = null;
@@ -2886,7 +2900,10 @@ export async function scrapePostPage(pageUrl, siteConfig = null, targetEp = null
     if (isPcloudPublinkUrl(l.href) && isSoft && !pcloud) pcloud = l.href;
     if (isHostOf(l.href, 'proton.me') && isSoft && !proton) proton = l.href;
     if (isHostOf(l.href, 'pixeldrain.com') && isSoft && !pixeldrain) pixeldrain = l.href;
-    if ((hrefLower.includes('.torrent') || hrefLower.includes('nyaa.si')) && !torrent) torrent = l.href;
+    if (isDirectTorrentFileUrl(l.href) && !torrent) torrent = l.href;
+    // SubDL publishes subtitle files on its own info page. That page is not a
+    // file download, so it is kept in a dedicated field and resolved later.
+    if (!subdl && /^https?:\/\/(?:www\.)?subdl\.com\/s\/info\/[a-z0-9]+/i.test(l.href)) subdl = l.href;
     if (isHostOf(l.href, 'buzzheavier.com') && isSoft && !buzzheavier) buzzheavier = l.href;
 
     if ((textLower.includes('hevc') || textLower.includes('x265')) && isSoft && !hevcLink) hevcLink = l.href;
@@ -2921,7 +2938,10 @@ export async function scrapePostPage(pageUrl, siteConfig = null, targetEp = null
   // A subtitle button can itself be a short link. Once expanded, expose the
   // underlying provider as well so the caller can use its folder/file resolver
   // after a plain HTTP download is unsuitable (notably Drive and MediaFire).
-  const resolvedLower = (directSubLink || '').toLowerCase();
+  if (/^https?:\/\/(?:www\.)?subdl\.com\/s\/info\/[a-z0-9]+/i.test(directSubLink || '')) {
+    if (!subdl) subdl = directSubLink;
+    directSubLink = null;
+  }
   if (isHostOf(directSubLink, 'top4top.io') && !top4top) top4top = directSubLink;
   if (isHostOf(directSubLink, 'mediafire.com') && !mediafire) mediafire = directSubLink;
   if (isAnyHostOf(directSubLink, ['drive.google.com', 'docs.google.com'])) drive = directSubLink;
@@ -2929,10 +2949,10 @@ export async function scrapePostPage(pageUrl, siteConfig = null, targetEp = null
   if (isPcloudPublinkUrl(directSubLink) && !pcloud) pcloud = directSubLink;
   if (isHostOf(directSubLink, 'proton.me') && !proton) proton = directSubLink;
   if (isHostOf(directSubLink, 'pixeldrain.com') && !pixeldrain) pixeldrain = directSubLink;
-  if ((resolvedLower.includes('.torrent') || resolvedLower.includes('nyaa.si')) && !torrent) torrent = directSubLink;
+  if (isDirectTorrentFileUrl(directSubLink) && !torrent) torrent = directSubLink;
   if (isHostOf(directSubLink, 'buzzheavier.com') && !buzzheavier) buzzheavier = directSubLink;
 
-  const bestDownloadUrl = directSubLink || (top4top || mediafire || pcloud || hevcLink || h264Link || mega || drive || proton || pixeldrain || torrent || buzzheavier || null);
+  const bestDownloadUrl = directSubLink || (top4top || mediafire || pcloud || hevcLink || h264Link || mega || drive || proton || pixeldrain || torrent || subdl || buzzheavier || null);
 
   const result = {
     title,
@@ -2949,6 +2969,7 @@ export async function scrapePostPage(pageUrl, siteConfig = null, targetEp = null
       proton,
       pixeldrain,
       torrent,
+      subdl,
       buzzheavier,
       hevc: hevcLink,
       h264: h264Link

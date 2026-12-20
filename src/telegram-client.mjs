@@ -3060,6 +3060,34 @@ export async function resolveSubdlDownloadData(infoUrl, options = {}) {
   };
 }
 
+/**
+ * Downloads the best subtitle package from a SubDL info page and returns the
+ * same shape as extractSubtitleAndFontsFromAnyFile (filePath/isArchive/ext).
+ * The SubDL info page itself is HTML, so only the resolved dl.subdl.com file is
+ * downloaded. A package without any .ass/.srt is refused.
+ */
+export async function downloadSubdlPackage(infoUrl, workDir, title, options = {}) {
+  const data = await resolveSubdlDownloadData(infoUrl, options);
+  if (!data) return null;
+  const primaryDlUrl = data.batchZipLink || data.individualLinks[0] || data.allLinks[0];
+  if (!primaryDlUrl) return null;
+
+  const tempPath = path.join(workDir, 'subdl_download');
+  await downloadFileToDisk(primaryDlUrl, tempPath, { Referer: infoUrl });
+  const extracted = extractSubtitleAndFontsFromAnyFile(tempPath, workDir, false, true, title);
+  if (!extracted?.filePath || !fs.existsSync(extracted.filePath)) return null;
+
+  let hasSubtitle = !extracted.isArchive && /\.(ass|srt)$/i.test(extracted.ext || '');
+  if (!hasSubtitle && extracted.isArchive) {
+    try {
+      hasSubtitle = listArchiveFiles(extracted.filePath).some(f => /\.(ass|srt)$/i.test(f));
+    } catch {
+      hasSubtitle = false;
+    }
+  }
+  return hasSubtitle ? extracted : null;
+}
+
 function extractKeywordsFromTitleOrFile(str) {
   const norm = (str || '')
     .toLowerCase()
@@ -5325,6 +5353,52 @@ export async function checkTelegramChannels(existingClient = null) {
             continue;
           }
 
+          // SubDL info pages are supported in this source too (a fansub post
+          // often links only its SubDL page for the subtitle files). Returns
+          // true when the message is terminally handled; false lets the normal
+          // cloud/torrent/direct path continue.
+          const trySubdl = async (subdlInfoUrl, workDir) => {
+            console.log(`   🌐 Resolving SUBDL link: ${subdlInfoUrl}`);
+            let pkg;
+            try {
+              pkg = await downloadSubdlPackage(subdlInfoUrl, workDir, titleLine);
+            } catch (e) {
+              console.warn(`   ⚠️ SubDL download failed:`, logSafe(e && e.message));
+              return false;
+            }
+            if (!pkg?.filePath) {
+              console.warn(`   ⚠️ SubDL link produced no usable subtitle package.`);
+              return false;
+            }
+
+            const effectiveTitle = pkg.resolvedTitle || titleLine;
+            const cleanFileName = getSafeTelegramFileName(effectiveTitle, pkg.ext);
+            const finalPath = path.join(OUT_DIR, cleanFileName);
+            safeMoveFile(pkg.filePath, finalPath);
+
+            const caption = formatCleanCaption(effectiveTitle, pkg.isArchive, false);
+            const gate = gateReleaseBeforePublish(posted, msgKey, phase1, {
+              effectiveTitle, resolved: titleLineResolved, isOfficial: false,
+            });
+            if (!gate.proceed) {
+              countSkipped(msgKey);
+              try { fs.rmSync(finalPath, { force: true }); } catch { }
+              return true;
+            }
+            console.log(`   📤 Publishing SubDL release: "${logSafe(caption)}"`);
+            const sendResult = await publishDocument(client, finalPath, caption);
+            if (sendResult?.ok) {
+              console.log(`   ✅ Successfully posted!`);
+              countPublished(msgKey);
+              markReleaseAsPosted(posted, msgKey, gate.mergedKeys);
+            } else {
+              countFailed(msgKey);
+              console.error(`   ❌ Failed to send document:`, sendResult);
+            }
+            try { fs.rmSync(finalPath, { force: true }); } catch { }
+            return true;
+          };
+
           // Case A: Direct file attached to the message
           if (msg.media && msg.media.document) {
             const doc = msg.media.document;
@@ -5423,6 +5497,18 @@ export async function checkTelegramChannels(existingClient = null) {
             }
           }
 
+          // A SubDL link can also be posted directly in the source message.
+          const directSubdlUrl = (text.match(/https?:\/\/(?:www\.)?subdl\.com\/s\/info\/[a-z0-9]+(?:\/[^\s"'<>]*)?/i) || [])[0];
+          if (directSubdlUrl) {
+            const subdlWorkDir = path.join(OUT_DIR, `subdl_${msg.id}`);
+            fs.mkdirSync(subdlWorkDir, { recursive: true });
+            try {
+              if (await trySubdl(directSubdlUrl, subdlWorkDir)) continue;
+            } finally {
+              try { fs.rmSync(subdlWorkDir, { recursive: true, force: true }); } catch { }
+            }
+          }
+
           // Case B: Post links in Fansub Channel (Multi-cloud / Torrent / Direct)
           const urlMatches = text.match(/https?:\/\/[^\s"'<>]+/gi) || [];
           const postPageCandidates = [...new Set(urlMatches)]
@@ -5475,6 +5561,11 @@ export async function checkTelegramChannels(existingClient = null) {
               try {
                 let downloadedFilePath = null;
                 let downloadedVideoSource = null;
+
+                // SubDL info page linked from the post page (e.g. a fansub post
+                // that hosts its subtitle files on SubDL).
+                const subdlInfoUrl = pageData.videoLinks?.subdl;
+                if (subdlInfoUrl && await trySubdl(subdlInfoUrl, fansubWorkDir)) break;
 
                 // 0. Multi-file subtitle selection (Celestial per-episode batch:
                 //    the index stores 04.ass / 05.ass / 06.ass separately, so a

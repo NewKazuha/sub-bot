@@ -1769,6 +1769,89 @@ test('scrapePostPage ignores Blogger <article data-url> container and selects re
 });
 
 
+test('scrapePostPage does not treat a Nyaa search/view page as a .torrent file', async () => {
+  const realFetch = globalThis.fetch;
+  const html = `
+    <html><body>
+      <h1 class="entry-title">Deji Meets Girl – 01 – 12 [Full]</h1>
+      <p>
+        <a href="https://nyaa.si/?f=0&amp;c=0_0&amp;q=%5BNC-raws%5D+Deji+Meets+Girl">NC-Raws</a> :الخام
+        <a href="https://subdl.com/s/info/5aA8Nen6IV/deji-meets-girl">SubDL</a> :ملفات الترجمة
+      </p>
+    </body></html>
+  `;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => 'text/html' },
+    text: async () => html,
+  });
+  __resetNegativeCache();
+  try {
+    const data = await scrapePostPage(
+      'https://kazarisubs.wordpress.com/2026/12/19/deji-meets-girl-01-12-full/',
+      null, null, '[Kazari] Deji Meets Girl - 01 - 12 [Full]',
+    );
+    assert.equal(data.videoLinks?.torrent, null, 'a Nyaa search page is not a torrent file');
+    const subdlUrl = 'https://subdl.com/s/info/5aA8Nen6IV/deji-meets-girl';
+    assert.equal(data.videoLinks?.subdl, subdlUrl, 'the SubDL info page is kept as its own provider link');
+    assert.equal(data.bestDownloadUrl, subdlUrl, 'the SubDL link is usable even without a torrent');
+  } finally {
+    globalThis.fetch = realFetch;
+    __resetNegativeCache();
+  }
+});
+
+test('scrapePostPage leaves a Nyaa search page with no download link', async () => {
+  const realFetch = globalThis.fetch;
+  const html = `
+    <html><body>
+      <h1 class="entry-title">Release</h1>
+      <a href="https://nyaa.si/?f=0&amp;c=0_0&amp;q=Release">NC-Raws</a>
+    </body></html>
+  `;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => 'text/html' },
+    text: async () => html,
+  });
+  __resetNegativeCache();
+  try {
+    const data = await scrapePostPage('https://example.test/release', null, null, 'Release');
+    assert.equal(data.videoLinks?.torrent, null);
+    assert.equal(data.bestDownloadUrl, null);
+  } finally {
+    globalThis.fetch = realFetch;
+    __resetNegativeCache();
+  }
+});
+
+test('scrapePostPage still recognizes a real .torrent link', async () => {
+  const realFetch = globalThis.fetch;
+  const html = `
+    <html><body>
+      <h1 class="entry-title">Release</h1>
+      <a href="https://nyaa.si/download/123456.torrent">Torrent</a>
+    </body></html>
+  `;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => 'text/html' },
+    text: async () => html,
+  });
+  __resetNegativeCache();
+  try {
+    const data = await scrapePostPage('https://example.test/release', null, null, 'Release');
+    assert.equal(data.videoLinks?.torrent, 'https://nyaa.si/download/123456.torrent');
+    assert.equal(data.bestDownloadUrl, 'https://nyaa.si/download/123456.torrent');
+  } finally {
+    globalThis.fetch = realFetch;
+    __resetNegativeCache();
+  }
+});
+
 test('celestialBatchRange returns exactly the range celestialRangeMatch accepted (preceding Part text)', () => {
   // The FIRST range-looking token is "Part 2 - 04" (a period marker + the
   // range start). A second parser (extractExplicitEpisodeRange) would return
