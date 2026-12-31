@@ -572,7 +572,6 @@ export async function teardownTelegramClient(client, { timeoutMs = 5000 } = {}) 
       Promise.resolve(closeCall).catch(() => { }),
       new Promise((resolve) => {
         timerId = setTimeout(resolve, timeoutMs);
-        if (typeof timerId.unref === 'function') timerId.unref();
       }),
     ]);
   } finally {
