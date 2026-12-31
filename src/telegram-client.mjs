@@ -89,7 +89,8 @@ export function isUrlHostOf(url, domain) {
 }
 
 export function shouldDownloadViaBrowser(url) {
-  return isRocksDdlHost(url) || isCelestialIndexHost(url) || isAnimeSanDdlHost(url);
+  return isRocksDdlHost(url) || isCelestialIndexHost(url) || isAnimeSanDdlHost(url) ||
+    isUrlHostOf(url, 'subs.mugisubs.workers.dev');
 }
 
 // Extract the FIRST URL in `text` whose hostname is one of `domains`. The
@@ -5282,7 +5283,7 @@ export async function checkTelegramChannels(existingClient = null) {
                     let tempDest = null;
                     try {
                       tempDest = path.join(OUT_DIR, nextTempTag('lazy'));
-                      const dlOptions = pageData?.source === 'mugi-worker' ? { expectedHost: new URL(directUrl).hostname } : {};
+                      const dlOptions = (pageData?.source === 'mugi-worker' || pageData?.source === 'mugi-page') ? { expectedHost: new URL(directUrl).hostname } : {};
                       // X4: a direct (non-subtitle) payload is bounded by the
                       // 4 GiB ceiling.
                       dlOptions.maxBytes = CLOUD_CAP_LIMITS.CLOUD_FILE_MAX_BYTES;
@@ -5656,7 +5657,7 @@ export async function checkTelegramChannels(existingClient = null) {
                   try {
                     console.log(`   📥 Direct download: ${redactUrl(directUrl)}`);
                     const tempDest = path.join(fansubWorkDir, `direct_${Date.now()}`);
-                    const dlOptions = pageData?.source === 'mugi-worker' ? { expectedHost: new URL(directUrl).hostname } : {};
+                    const dlOptions = (pageData?.source === 'mugi-worker' || pageData?.source === 'mugi-page') ? { expectedHost: new URL(directUrl).hostname } : {};
                     // X4: a direct (non-subtitle) payload is bounded by the
                     // 4 GiB ceiling.
                     dlOptions.maxBytes = CLOUD_CAP_LIMITS.CLOUD_FILE_MAX_BYTES;

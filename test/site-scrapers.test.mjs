@@ -24,6 +24,11 @@ const {
   isMugiHost,
   __setFetchImpl,
   __resetMugiWorkerState,
+  __setMugiCurlPostJson,
+  __setMugiBrowserPostJson,
+  __setMugiPageFetch,
+  __setMugiShortLinkResolver,
+  __getMugiWorkerState,
   __setCelestialFetchImpl,
   __resetCelestialIndexState,
   resolveCelestialSubtitleFromIndex,
@@ -1902,4 +1907,344 @@ test('Celestial resolver finds series folder and 01~12 END.7z + external fonts f
   assert.ok(resolvedWithoutEp, 'expected folder match even when targetEp is blank');
   assert.equal(resolvedWithoutEp.fileName, '[Celestial-Dragons] Tempal - Item no Chikara - 01~12 END.7z');
   assert.ok(calls.length > 0);
+});
+
+// ---------------------------------------------------------------------------
+// Mugi-Subs 403 transport fallback, page fallback and circuit breaker
+// ---------------------------------------------------------------------------
+
+const WAZA_ROOT_FOLDER = 'Monogatari Series';
+const WAZA_RELEASE_FOLDER = '13- Wazamonogatari - Karen Ogre';
+const WAZA_RELEASE_FILE = '[Mugi] Wazamonogatari - Karen Ogre - 01.ass';
+const WAZA_RELEASE_TITLE = '[Mugi-Subs] Wazamonogatari: Karen Ogre - 01';
+const WAZA_PAGE = 'https://mugi-subs.com/wazamonogatari-karen-ogre/';
+const wazaSeriesPath = `/0:/${encodeURIComponent(WAZA_ROOT_FOLDER)}/`;
+const wazaFolderPath = `/0:/${encodeURIComponent(WAZA_ROOT_FOLDER)}/${encodeURIComponent(WAZA_RELEASE_FOLDER)}/`;
+const WAZA_FOLDER_URL = `https://subs.mugisubs.workers.dev${wazaFolderPath}`;
+const WAZA_FILE_URL = `${WAZA_FOLDER_URL}${encodeURIComponent(WAZA_RELEASE_FILE)}`;
+const WAZA_SUBTITLE_LINK = 'https://urls.mugi-subs.com/aqwzx';
+const WAZA_PAGE_HTML = `<!doctype html><html><body>
+  <section><h2>التحميل</h2><a href="https://urls.mugi-subs.com/1pahs">DDL</a></section>
+  <section><h2>ملف الترجمة والخطوط</h2><a href="${WAZA_SUBTITLE_LINK}">تحميل</a></section>
+</body></html>`;
+
+function wazaRootListing() {
+  return {
+    nextPageToken: null,
+    curPageIndex: 0,
+    data: { files: [{ name: WAZA_ROOT_FOLDER, mimeType: 'application/vnd.google-apps.folder' }] },
+  };
+}
+
+function wazaSeriesListing() {
+  return {
+    nextPageToken: null,
+    curPageIndex: 0,
+    data: {
+      files: [
+        { name: '12- Monogatari Series Off & Monster Season', mimeType: 'application/vnd.google-apps.folder' },
+        { name: WAZA_RELEASE_FOLDER, mimeType: 'application/vnd.google-apps.folder' },
+        { name: 'Monogatari Series 1-12 Subs + Fonts.zip', mimeType: 'application/zip' },
+      ],
+    },
+  };
+}
+
+function wazaReleaseListing(fileNames = [WAZA_RELEASE_FILE]) {
+  return {
+    nextPageToken: null,
+    curPageIndex: 0,
+    data: {
+      files: [
+        { name: 'Fonts', mimeType: 'application/vnd.google-apps.folder' },
+        ...fileNames.map(name => ({ name, mimeType: 'application/octet-stream' })),
+      ],
+    },
+  };
+}
+
+function wazaJsonForPath(urlPath) {
+  if (urlPath === '/0:/') return wazaRootListing();
+  if (urlPath === wazaSeriesPath) return wazaSeriesListing();
+  if (urlPath === wazaFolderPath) return wazaReleaseListing();
+  return null;
+}
+
+function forbidden403() {
+  return { ok: false, status: 403, headers: { get: () => null }, text: async () => '' };
+}
+
+test('Mugi fallback: Node 403 then curl_cffi JSON succeeds for Wazamonogatari ep 01', async () => {
+  let nodeCalls = 0;
+  let curlCalls = 0;
+  let browserCalls = 0;
+  __setFetchImpl(async () => { nodeCalls++; return forbidden403(); });
+  __setMugiCurlPostJson(async (urlPath) => { curlCalls++; return wazaJsonForPath(urlPath); });
+  __setMugiBrowserPostJson(async () => { browserCalls++; return null; });
+
+  const result = await resolveMugiSubtitleFromWorker(WAZA_RELEASE_TITLE, '01');
+  assert.ok(result, 'expected curl_cffi fallback to resolve the episode');
+  assert.equal(result.url, WAZA_FILE_URL);
+  assert.equal(result.fileName, WAZA_RELEASE_FILE);
+  assert.ok(nodeCalls >= 3, 'root, series and release folders all hit the Node path first');
+  assert.ok(curlCalls >= 3, 'each 403 must be retried through curl_cffi');
+  assert.equal(browserCalls, 0, 'Chromium is only tried after curl_cffi fails');
+  const state = __getMugiWorkerState();
+  assert.equal(state.consecutiveFailures, 0);
+  assert.equal(state.lastTransportFailed, false);
+});
+
+test('Mugi fallback: Node and curl_cffi fail then Chromium JSON succeeds', async () => {
+  let nodeCalls = 0;
+  let curlCalls = 0;
+  let browserCalls = 0;
+  __setFetchImpl(async () => { nodeCalls++; return forbidden403(); });
+  __setMugiCurlPostJson(async () => { curlCalls++; return null; });
+  __setMugiBrowserPostJson(async (urlPath) => { browserCalls++; return wazaJsonForPath(urlPath); });
+
+  const result = await resolveMugiSubtitleFromWorker(WAZA_RELEASE_TITLE, '01');
+  assert.ok(result, 'expected Chromium JSON fallback to resolve the episode');
+  assert.equal(result.url, WAZA_FILE_URL);
+  assert.ok(nodeCalls >= 3);
+  assert.ok(curlCalls >= 3);
+  assert.ok(browserCalls >= 3);
+  assert.equal(__getMugiWorkerState().consecutiveFailures, 0);
+});
+
+test('Mugi breaker opens only after all transports fail 3 times without excessive retries', async () => {
+  let nodeCalls = 0;
+  let curlCalls = 0;
+  let browserCalls = 0;
+  __setFetchImpl(async () => { nodeCalls++; return forbidden403(); });
+  __setMugiCurlPostJson(async () => { curlCalls++; return null; });
+  __setMugiBrowserPostJson(async () => { browserCalls++; return null; });
+
+  for (let i = 0; i < 3; i++) {
+    assert.equal(await resolveMugiSubtitleFromWorker(WAZA_RELEASE_TITLE, '01'), null);
+  }
+  assert.deepEqual([nodeCalls, curlCalls, browserCalls], [3, 3, 3],
+    'one failed worker request must try each transport exactly once');
+  let state = __getMugiWorkerState();
+  assert.equal(state.consecutiveFailures, 3);
+  assert.equal(state.breakerWarned, false);
+
+  assert.equal(await resolveMugiSubtitleFromWorker(WAZA_RELEASE_TITLE, '01'), null);
+  assert.deepEqual([nodeCalls, curlCalls, browserCalls], [3, 3, 3],
+    'the open breaker must skip the worker entirely');
+  state = __getMugiWorkerState();
+  assert.equal(state.breakerWarned, true);
+  assert.equal(state.lastTransportFailed, true);
+});
+
+test('Mugi fallback success resets the consecutive failure counter', async () => {
+  let mode = 'fail';
+  __setFetchImpl(async (url) => {
+    if (mode === 'node-ok') {
+      const json = wazaJsonForPath(new URL(url).pathname);
+      return json ? jsonResponse(json) : forbidden403();
+    }
+    return forbidden403();
+  });
+  __setMugiCurlPostJson(async (urlPath) => (mode === 'curl-ok' ? wazaJsonForPath(urlPath) : null));
+  __setMugiBrowserPostJson(async () => null);
+
+  assert.equal(await resolveMugiSubtitleFromWorker(WAZA_RELEASE_TITLE, '01'), null);
+  assert.equal(await resolveMugiSubtitleFromWorker(WAZA_RELEASE_TITLE, '01'), null);
+  assert.equal(__getMugiWorkerState().consecutiveFailures, 2);
+
+  mode = 'curl-ok';
+  const resolved = await resolveMugiSubtitleFromWorker(WAZA_RELEASE_TITLE, '01');
+  assert.ok(resolved, 'a successful fallback must resolve');
+  assert.equal(resolved.url, WAZA_FILE_URL);
+  assert.equal(__getMugiWorkerState().consecutiveFailures, 0);
+  assert.equal(__getMugiWorkerState().lastTransportFailed, false);
+
+  mode = 'fail';
+  assert.equal(await resolveMugiSubtitleFromWorker(WAZA_RELEASE_TITLE, '01'), null);
+  assert.equal(await resolveMugiSubtitleFromWorker(WAZA_RELEASE_TITLE, '01'), null);
+  assert.equal(__getMugiWorkerState().consecutiveFailures, 2,
+    'failures after a success start from zero again');
+  assert.equal(__getMugiWorkerState().breakerWarned, false);
+
+  mode = 'node-ok';
+  const again = await resolveMugiSubtitleFromWorker(WAZA_RELEASE_TITLE, '01');
+  assert.ok(again, 'two failures after a reset must not trip the breaker');
+  assert.equal(again.url, WAZA_FILE_URL);
+});
+
+test('Mugi valid JSON without a matching episode is not a transport failure', async () => {
+  let nodeCalls = 0;
+  let curlCalls = 0;
+  let browserCalls = 0;
+  let pageCalls = 0;
+  const impl = async (url) => {
+    nodeCalls++;
+    const pathname = new URL(url).pathname;
+    if (pathname === '/0:/') return jsonResponse(wazaRootListing());
+    if (pathname === wazaSeriesPath) return jsonResponse(wazaSeriesListing());
+    if (pathname === wazaFolderPath) {
+      return jsonResponse(wazaReleaseListing(['[Mugi] Wazamonogatari - Karen Ogre - 02.ass']));
+    }
+    if (pathname.startsWith('/0:/')) {
+      return jsonResponse({ nextPageToken: null, curPageIndex: 0, data: { files: [] } });
+    }
+    return forbidden403();
+  };
+  __setFetchImpl(impl);
+  __setMugiCurlPostJson(async () => { curlCalls++; return null; });
+  __setMugiBrowserPostJson(async () => { browserCalls++; return null; });
+  __setMugiPageFetch(async () => { pageCalls++; return WAZA_PAGE_HTML; });
+
+  for (let i = 0; i < 4; i++) {
+    assert.equal(await resolveMugiSubtitleFromWorker(WAZA_RELEASE_TITLE, '01'), null,
+      'a different episode in the folder must never be substituted for 01');
+  }
+  const state = __getMugiWorkerState();
+  assert.equal(state.consecutiveFailures, 0, 'a healthy worker "no match" is not a failure');
+  assert.equal(state.lastTransportFailed, false);
+  assert.equal(state.breakerWarned, false);
+  assert.equal(curlCalls, 0);
+  assert.equal(browserCalls, 0);
+
+  __setFetchImpl(impl);
+  const pageData = await scrapePostPage(WAZA_PAGE, null, '01', WAZA_RELEASE_TITLE);
+  assert.equal(pageData, null);
+  assert.equal(pageCalls, 0, 'a healthy worker no-match must not fetch the blocked page');
+  assert.ok(nodeCalls > 0);
+});
+
+test('Mugi page fallback refuses shortener redirects to internal or untrusted hosts', async () => {
+  const lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  const badLocations = [
+    'http://169.254.169.254/latest/meta-data/',
+    'https://evil.example/0:/Monogatari%20Series/13-%20Wazamonogatari%20-%20Karen%20Ogre/',
+  ];
+  const realFetch = globalThis.fetch;
+  try {
+    for (const badLocation of badLocations) {
+      __resetMugiWorkerState();
+      const globalCalls = [];
+      globalThis.fetch = async (url) => {
+        globalCalls.push(String(url));
+        return {
+          status: 302,
+          headers: { get: name => (String(name).toLowerCase() === 'location' ? badLocation : null) },
+          body: { cancel: async () => { } },
+        };
+      };
+      let pageFetches = 0;
+      __setFetchImpl(async (url) => {
+        if (new URL(url).pathname === '/0:/') return forbidden403();
+        throw new Error('worker folder must not be requested after an unsafe redirect');
+      });
+      __setMugiCurlPostJson(async () => null);
+      __setMugiBrowserPostJson(async () => null);
+      __setMugiPageFetch(async () => { pageFetches++; return WAZA_PAGE_HTML; });
+
+      const data = await scrapePostPage(WAZA_PAGE, null, '01', WAZA_RELEASE_TITLE, { lookup });
+      assert.equal(data, null, `unsafe redirect must be refused: ${badLocation}`);
+      assert.equal(pageFetches, 1);
+      assert.ok(globalCalls.length >= 1);
+      assert.ok(globalCalls.every(u => u.startsWith('https://urls.mugi-subs.com/')),
+        `an unsafe target was requested: ${JSON.stringify(globalCalls)}`);
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('Mugi page fallback extracts the subtitle link, resolves it and picks the ep 01 .ass', async () => {
+  const lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  const realFetch = globalThis.fetch;
+  const shortenerCalls = [];
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    if (target === WAZA_SUBTITLE_LINK) {
+      shortenerCalls.push(target);
+      return {
+        status: 302,
+        headers: { get: name => (String(name).toLowerCase() === 'location' ? WAZA_FOLDER_URL : null) },
+        body: { cancel: async () => { } },
+      };
+    }
+    throw new Error(`unexpected global fetch: ${target}`);
+  };
+  try {
+    __resetMugiWorkerState();
+    const workerCalls = [];
+    __setFetchImpl(async (url) => {
+      const pathname = new URL(url).pathname;
+      workerCalls.push(pathname);
+      if (pathname === '/0:/') return forbidden403();
+      if (pathname === wazaFolderPath) return jsonResponse(wazaReleaseListing());
+      throw new Error(`unexpected worker path: ${pathname}`);
+    });
+    __setMugiCurlPostJson(async () => null);
+    __setMugiBrowserPostJson(async () => null);
+    __setMugiPageFetch(async (url) => {
+      assert.equal(url, WAZA_PAGE);
+      return WAZA_PAGE_HTML;
+    });
+
+    const data = await scrapePostPage(WAZA_PAGE, null, '01', WAZA_RELEASE_TITLE, { lookup });
+    assert.ok(data, 'expected the page fallback to resolve the episode');
+    assert.equal(data.source, 'mugi-page');
+    assert.equal(data.bestDownloadUrl, WAZA_FILE_URL);
+    assert.equal(data.videoLinks.directSub, WAZA_FILE_URL);
+    assert.deepEqual(shortenerCalls, [WAZA_SUBTITLE_LINK],
+      'only the subtitle-section link (not the DDL link) may be expanded');
+    assert.ok(workerCalls.includes('/0:/'));
+    assert.ok(workerCalls.includes(wazaFolderPath));
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('Wazamonogatari: Karen Ogre - 01 resolves the nested worker folder .ass file', async () => {
+  const workerCalls = [];
+  __setFetchImpl(async (url) => {
+    const pathname = new URL(url).pathname;
+    workerCalls.push(pathname);
+    const json = wazaJsonForPath(pathname);
+    if (json) return jsonResponse(json);
+    throw new Error(`unexpected worker path: ${pathname}`);
+  });
+
+  const result = await resolveMugiSubtitleFromWorker(WAZA_RELEASE_TITLE, '01');
+  assert.ok(result, 'expected the nested Wazamonogatari release folder to resolve');
+  assert.equal(result.url, WAZA_FILE_URL);
+  assert.equal(result.fileName, WAZA_RELEASE_FILE);
+  assert.equal(result.folderName, WAZA_RELEASE_FOLDER);
+  assert.deepEqual(result.folderPath, [WAZA_ROOT_FOLDER, WAZA_RELEASE_FOLDER]);
+  assert.ok(workerCalls.includes('/0:/'));
+  assert.ok(workerCalls.includes(wazaSeriesPath));
+  assert.ok(workerCalls.includes(wazaFolderPath));
+});
+
+test('an open worker breaker does not prevent the page fallback from resolving', async () => {
+  let allowFolderListing = false;
+  __setFetchImpl(async (url) => {
+    const pathname = new URL(url).pathname;
+    if (pathname === wazaFolderPath && allowFolderListing) {
+      return jsonResponse(wazaReleaseListing());
+    }
+    return forbidden403();
+  });
+  __setMugiCurlPostJson(async () => null);
+  __setMugiBrowserPostJson(async () => null);
+
+  for (let i = 0; i < 3; i++) {
+    assert.equal(await resolveMugiSubtitleFromWorker(WAZA_RELEASE_TITLE, '01'), null);
+  }
+  assert.equal(__getMugiWorkerState().consecutiveFailures, 3);
+
+  allowFolderListing = true;
+  __setMugiPageFetch(async () => WAZA_PAGE_HTML);
+  __setMugiShortLinkResolver(async () => WAZA_FOLDER_URL);
+  const data = await scrapePostPage(WAZA_PAGE, null, '01', WAZA_RELEASE_TITLE);
+  assert.ok(data, 'the page fallback must still be attempted while the breaker is open');
+  assert.equal(data.source, 'mugi-page');
+  assert.equal(data.bestDownloadUrl, WAZA_FILE_URL);
+  assert.equal(__getMugiWorkerState().consecutiveFailures, 0,
+    'the page fallback success must reset the breaker counter');
 });

@@ -129,6 +129,41 @@ export async function fetchRenderedHtml(url, { timeoutMs = 60000 } = {}) {
   return null;
 }
 
+/**
+ * Render an already-known page in headless Chromium and return its HTML.
+ * Unlike fetchRenderedHtml this does not wait for Rocks-Team-specific links;
+ * it is a transport fallback for pages whose HTML is server-rendered but whose
+ * host rejects plain Node/curl requests.
+ */
+export async function fetchBrowserHtml(url, { timeoutMs = 45000 } = {}) {
+  let page = null;
+  try {
+    const target = new URL(url);
+    if (target.protocol !== 'https:' && target.protocol !== 'http:') return null;
+    if (target.username || target.password) return null;
+    const context = await getContext();
+    page = await context.newPage();
+    const deadline = Date.now() + Math.max(1, Number(timeoutMs) || 45000);
+    await page.goto(target.toString(), {
+      waitUntil: 'domcontentloaded',
+      timeout: Math.max(1, deadline - Date.now()),
+    });
+    await page.waitForFunction(
+      () => !/just a moment|attention required/i.test(document.title),
+      null,
+      { timeout: Math.min(10_000, Math.max(1, deadline - Date.now())) }
+    ).catch(() => { });
+    return await page.content();
+  } catch (e) {
+    console.warn(`[browser-fetch] Could not render ${redactUrl(url)}:`, redactUrlInMessage(e.message, url));
+    return null;
+  } finally {
+    if (page) {
+      try { await page.close(); } catch { }
+    }
+  }
+}
+
 export async function postJsonViaBrowser(url, body, { timeoutMs = 60000, maxBytes = 2_000_000 } = {}) {
   let page = null;
   let label = 'request';

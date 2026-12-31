@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { matchesEpisode, logSafe, isPcloudPublinkUrl, CLOUD_RANGE_MAX_SPAN } from './cloud-folders.mjs';
 import { getCachedCanonical } from './title-identity.mjs';
-import { fetchRenderedHtml, isRocksDdlHost, isRocksHost, postJsonViaBrowser } from './browser-fetch.mjs';
+import { fetchRenderedHtml, fetchBrowserHtml, isRocksDdlHost, isRocksHost, postJsonViaBrowser } from './browser-fetch.mjs';
+import { runCfFetchText } from './curl-fetch.mjs';
 import {
   RECOVERY_CODES, isRecoveryRedirectOption, recoveryFatalCodeFor
 } from './recovery.mjs';
@@ -127,6 +128,8 @@ export async function fetchValidatedMetaRefreshChain(initialUrl, sourceUrl, cook
 // is Cloudflare-403 for datacenter IPs, so we resolve releases via the worker
 // API instead of scraping the blocked page.
 const MUGI_WORKER_BASE = 'https://subs.mugisubs.workers.dev';
+const MUGI_WORKER_HOST = 'subs.mugisubs.workers.dev';
+const MUGI_SHORTENER_HOST = 'urls.mugi-subs.com';
 const MUGI_WORKER_TIMEOUT_MS = 15_000;
 // Root listing TTL is 120 s so it survives a full 60 s poll cycle (the previous
 // 60 s TTL expired mid-cycle and re-fetched the root on every poll).
@@ -136,24 +139,81 @@ const MUGI_MAX_CANDIDATES = 8;
 const MUGI_MAX_JSON_BYTES = 2_000_000;
 const MUGI_MAX_NAME_LENGTH = 1_024;
 const MUGI_BREAKER_THRESHOLD = 3;
+const MUGI_MAX_TREE_DEPTH = 3;
+const MUGI_MAX_LISTING_REQUESTS = 18;
+const MUGI_PAGE_FALLBACK_TIMEOUT_MS = 45_000;
 
 let mugiFetchImpl = (...args) => globalThis.fetch(...args);
+let mugiFallbackPostJsonImpl = (...args) => defaultMugiFallbackPostJson(...args);
+let mugiCurlPostJsonImpl = (...args) => defaultMugiCurlPostJson(...args);
+let mugiBrowserPostJsonImpl = (...args) => defaultMugiBrowserPostJson(...args);
+let mugiPageFetchImpl = (...args) => defaultMugiPageFetch(...args);
+let mugiShortLinkResolverImpl = (...args) => defaultMugiResolveShortLink(...args);
 let mugiRootCache = null;
 // Circuit breaker: after MUGI_BREAKER_THRESHOLD consecutive worker request
 // failures, stop hammering the worker for the rest of the process lifetime.
 let mugiConsecutiveFailures = 0;
 let mugiBreakerWarned = false;
+// True when the last worker resolution failed because every transport failed
+// (403 / network), not because the worker answered and had no matching file.
+// The page fallback is gated on this so a healthy worker's "no match" never
+// triggers a blocked mugi-subs.com page fetch (covered by existing tests).
+let mugiLastTransportFailed = false;
 
 // Test hooks. Not used by production code paths.
 export function __setFetchImpl(fn) {
   mugiFetchImpl = fn;
 }
 
+export function __setMugiFallbackPostJson(fn) {
+  mugiFallbackPostJsonImpl = typeof fn === 'function'
+    ? fn
+    : (...args) => defaultMugiFallbackPostJson(...args);
+}
+
+export function __setMugiCurlPostJson(fn) {
+  mugiCurlPostJsonImpl = typeof fn === 'function'
+    ? fn
+    : (...args) => defaultMugiCurlPostJson(...args);
+}
+
+export function __setMugiBrowserPostJson(fn) {
+  mugiBrowserPostJsonImpl = typeof fn === 'function'
+    ? fn
+    : (...args) => defaultMugiBrowserPostJson(...args);
+}
+
+export function __setMugiPageFetch(fn) {
+  mugiPageFetchImpl = typeof fn === 'function'
+    ? fn
+    : (...args) => defaultMugiPageFetch(...args);
+}
+
+export function __setMugiShortLinkResolver(fn) {
+  mugiShortLinkResolverImpl = typeof fn === 'function'
+    ? fn
+    : (...args) => defaultMugiResolveShortLink(...args);
+}
+
+export function __getMugiWorkerState() {
+  return {
+    consecutiveFailures: mugiConsecutiveFailures,
+    breakerWarned: mugiBreakerWarned,
+    lastTransportFailed: mugiLastTransportFailed,
+  };
+}
+
 export function __resetMugiWorkerState() {
   mugiRootCache = null;
   mugiConsecutiveFailures = 0;
   mugiBreakerWarned = false;
+  mugiLastTransportFailed = false;
   mugiFetchImpl = (...args) => globalThis.fetch(...args);
+  mugiFallbackPostJsonImpl = (...args) => defaultMugiFallbackPostJson(...args);
+  mugiCurlPostJsonImpl = (...args) => defaultMugiCurlPostJson(...args);
+  mugiBrowserPostJsonImpl = (...args) => defaultMugiBrowserPostJson(...args);
+  mugiPageFetchImpl = (...args) => defaultMugiPageFetch(...args);
+  mugiShortLinkResolverImpl = (...args) => defaultMugiResolveShortLink(...args);
 }
 
 // ---------------------------------------------------------------------------
@@ -315,7 +375,85 @@ export function mugiNormalizeTokens(input, targetEp = '') {
   });
 }
 
+// Transport fallback for the Mugi worker when Node fetch is Cloudflare-403 on
+// datacenter runners. curl_cffi (Chrome TLS impersonation) is fast; the shared
+// headless Chromium is the second chance. Both keep redirects disabled.
+async function defaultMugiCurlPostJson(urlPath, body, timeoutMs) {
+  const url = `${MUGI_WORKER_BASE}${urlPath}`;
+  const boundedTimeout = Math.min(Math.max(1_000, Number(timeoutMs) || MUGI_WORKER_TIMEOUT_MS), 25_000);
+  try {
+    const text = runCfFetchText({
+      url,
+      method: 'POST',
+      body: JSON.stringify(body),
+      contentType: 'application/json',
+      timeoutMs: boundedTimeout,
+      maxBuffer: MUGI_MAX_JSON_BYTES + 1024,
+      requireOk: true,
+      maxBytes: MUGI_MAX_JSON_BYTES,
+      requestTimeoutSec: Math.max(1, Math.ceil(boundedTimeout / 1000) - 1),
+      scriptPath: path.resolve('scripts/cf_fetch.py'),
+    });
+    if (typeof text === 'string' && text.length <= MUGI_MAX_JSON_BYTES) {
+      try {
+        return JSON.parse(text);
+      } catch (e) {
+        console.warn(`   ⚠️ Mugi worker curl_cffi response for ${urlPath} was not valid JSON: ${e.message}`);
+      }
+    }
+  } catch (e) {
+    console.warn(`   ⚠️ Mugi worker curl_cffi fallback failed for ${urlPath}: ${e.message}`);
+  }
+  return null;
+}
+
+async function defaultMugiBrowserPostJson(urlPath, body, timeoutMs) {
+  const url = `${MUGI_WORKER_BASE}${urlPath}`;
+  const boundedTimeout = Math.min(Math.max(1_000, Number(timeoutMs) || MUGI_WORKER_TIMEOUT_MS), 25_000);
+  try {
+    const result = await postJsonViaBrowser(url, body, {
+      timeoutMs: boundedTimeout,
+      maxBytes: MUGI_MAX_JSON_BYTES,
+    });
+    if (result && typeof result.text === 'string' && result.text.length <= MUGI_MAX_JSON_BYTES) {
+      try {
+        return JSON.parse(result.text);
+      } catch (e) {
+        console.warn(`   ⚠️ Mugi worker browser response for ${urlPath} was not valid JSON: ${e.message}`);
+      }
+    }
+  } catch (e) {
+    console.warn(`   ⚠️ Mugi worker browser fallback failed for ${urlPath}: ${e.message}`);
+  }
+  return null;
+}
+
+async function defaultMugiFallbackPostJson(urlPath, body, timeoutMs) {
+  try {
+    const fromCurl = await mugiCurlPostJsonImpl(urlPath, body, timeoutMs);
+    if (fromCurl) return fromCurl;
+  } catch (e) {
+    console.warn(`   ⚠️ Mugi worker curl_cffi fallback failed for ${urlPath}: ${e.message}`);
+  }
+  try {
+    return await mugiBrowserPostJsonImpl(urlPath, body, timeoutMs);
+  } catch (e) {
+    console.warn(`   ⚠️ Mugi worker browser fallback failed for ${urlPath}: ${e.message}`);
+    return null;
+  }
+}
+
+async function defaultMugiPageFetch(url, { recovery = false } = {}) {
+  const html = fetchHtmlWithImpersonation(url);
+  const blocked = Boolean(html) && /just a moment|attention required|cf-chl-/i.test(html);
+  if (html && !blocked) return html;
+  if (recovery) return html || null;
+  const rendered = await fetchBrowserHtml(url, { timeoutMs: MUGI_PAGE_FALLBACK_TIMEOUT_MS });
+  return rendered || html || null;
+}
+
 async function mugiPostJson(urlPath, body, timeoutMs = MUGI_WORKER_TIMEOUT_MS) {
+  let transportFailed = false;
   try {
     const res = await mugiFetchImpl(`${MUGI_WORKER_BASE}${urlPath}`, {
       method: 'POST',
@@ -328,36 +466,50 @@ async function mugiPostJson(urlPath, body, timeoutMs = MUGI_WORKER_TIMEOUT_MS) {
     });
     if (!res || !res.ok) {
       console.warn(`   ⚠️ Mugi worker request failed (${res ? res.status : 'no response'}) for ${urlPath}`);
-      mugiConsecutiveFailures++;
-      return null;
+      transportFailed = true;
+    } else {
+      const declaredLength = Number(res.headers?.get?.('content-length'));
+      if (Number.isFinite(declaredLength) && declaredLength > MUGI_MAX_JSON_BYTES) {
+        console.warn(`   ⚠️ Mugi worker response for ${urlPath} declared ${declaredLength} bytes; refusing to read`);
+        mugiConsecutiveFailures++;
+        mugiLastTransportFailed = true;
+        return null;
+      }
+      const text = await res.text();
+      if (text.length > MUGI_MAX_JSON_BYTES) {
+        console.warn(`   ⚠️ Mugi worker response for ${urlPath} exceeded ${MUGI_MAX_JSON_BYTES} bytes; refusing to parse`);
+        mugiConsecutiveFailures++;
+        mugiLastTransportFailed = true;
+        return null;
+      }
+      let json;
+      try {
+        json = JSON.parse(text);
+      } catch (e) {
+        console.warn(`   ⚠️ Mugi worker response for ${urlPath} was not valid JSON: ${e.message}`);
+        mugiConsecutiveFailures++;
+        mugiLastTransportFailed = true;
+        return null;
+      }
+      mugiConsecutiveFailures = 0;
+      mugiLastTransportFailed = false;
+      return json;
     }
-    const declaredLength = Number(res.headers?.get?.('content-length'));
-    if (Number.isFinite(declaredLength) && declaredLength > MUGI_MAX_JSON_BYTES) {
-      console.warn(`   ⚠️ Mugi worker response for ${urlPath} declared ${declaredLength} bytes; refusing to read`);
-      mugiConsecutiveFailures++;
-      return null;
-    }
-    const text = await res.text();
-    if (text.length > MUGI_MAX_JSON_BYTES) {
-      console.warn(`   ⚠️ Mugi worker response for ${urlPath} exceeded ${MUGI_MAX_JSON_BYTES} bytes; refusing to parse`);
-      mugiConsecutiveFailures++;
-      return null;
-    }
-    let json;
-    try {
-      json = JSON.parse(text);
-    } catch (e) {
-      console.warn(`   ⚠️ Mugi worker response for ${urlPath} was not valid JSON: ${e.message}`);
-      mugiConsecutiveFailures++;
-      return null;
-    }
-    mugiConsecutiveFailures = 0;
-    return json;
   } catch (e) {
     console.warn(`   ⚠️ Mugi worker request error for ${urlPath}: ${e.message}`);
-    mugiConsecutiveFailures++;
-    return null;
+    transportFailed = true;
   }
+  if (transportFailed) {
+    const fallbackJson = await mugiFallbackPostJsonImpl(urlPath, body, timeoutMs);
+    if (fallbackJson) {
+      mugiConsecutiveFailures = 0;
+      mugiLastTransportFailed = false;
+      return fallbackJson;
+    }
+  }
+  mugiConsecutiveFailures++;
+  mugiLastTransportFailed = true;
+  return null;
 }
 
 function mugiEntriesFromJson(json) {
@@ -367,7 +519,7 @@ function mugiEntriesFromJson(json) {
 
 // Walk a worker folder listing, following nextPageToken up to MUGI_MAX_PAGES.
 // Returns the accumulated entries, or null when a page could not be fetched.
-async function fetchMugiListing(urlPath, deadline) {
+async function fetchMugiListing(urlPath, deadline, budget = null) {
   const entries = [];
   const seenNames = new Set();
   let pageToken = null;
@@ -378,6 +530,13 @@ async function fetchMugiListing(urlPath, deadline) {
     if (remaining <= 0) {
       console.warn(`   ⚠️ Mugi worker deadline exceeded while listing ${urlPath}`);
       return null;
+    }
+    if (budget) {
+      if (budget.remaining <= 0) {
+        console.warn(`   ⚠️ Mugi worker listing budget exhausted before ${urlPath}`);
+        return null;
+      }
+      budget.remaining--;
     }
     const body = page === 0
       ? { password: '' }
@@ -408,25 +567,38 @@ async function fetchMugiListing(urlPath, deadline) {
   return entries;
 }
 
-async function getMugiRootNames(deadline) {
+function mugiIsFolderEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  return entry.mimeType === 'application/vnd.google-apps.folder' ||
+    entry.type === 'folder' ||
+    entry.isFolder === true;
+}
+
+function mugiIsRootFolderEntry(entry) {
+  if (!entry || typeof entry.name !== 'string' || entry.name.length === 0) return false;
+  if (mugiIsFolderEntry(entry)) return true;
+  // Older worker fixtures/listings omit mimeType; names without a known file
+  // extension are folders (matching the historical root filter).
+  if (entry.mimeType) return false;
+  return !/\.(?:ass|srt|zip|rar|7z|mkv|mp4)$/i.test(entry.name);
+}
+
+async function getMugiRootEntries(deadline, budget) {
   const now = Date.now();
   if (mugiRootCache && (now - mugiRootCache.ts) < MUGI_ROOT_TTL_MS) {
-    return mugiRootCache.names;
+    return mugiRootCache.entries;
   }
-  const entries = await fetchMugiListing('/0:/', deadline);
+  const entries = await fetchMugiListing('/0:/', deadline, budget);
   if (!entries) return null;
 
-  const names = entries
-    .filter(f => !(f && f.mimeType && f.mimeType !== 'application/vnd.google-apps.folder'))
-    .map(f => f?.name)
-    .filter(n => typeof n === 'string' && n.length > 0);
-
-  if (names.length === 0) {
+  const folders = entries.filter(mugiIsRootFolderEntry);
+  if (folders.length === 0) {
     console.warn('   ⚠️ Mugi worker root listing returned no folder names');
     return null;
   }
-  mugiRootCache = { ts: now, names };
-  return names;
+  const safeEntries = folders.map(f => ({ name: f.name, mimeType: f.mimeType }));
+  mugiRootCache = { ts: now, entries: safeEntries };
+  return safeEntries;
 }
 
 function isUnsafeMugiName(name) {
@@ -435,26 +607,163 @@ function isUnsafeMugiName(name) {
   return name.includes('/') || name.includes('\\') || name.includes('..');
 }
 
+function mugiWorkerFolderPath(segments) {
+  return `/0:/${segments.map(segment => encodeURIComponent(segment)).join('/')}/`;
+}
+
+function mugiTokenMatches(releaseToken, candidateToken) {
+  if (!releaseToken || !candidateToken) return false;
+  if (releaseToken === candidateToken) return true;
+  if (releaseToken.length < 4 || candidateToken.length < 4) return false;
+  return releaseToken.includes(candidateToken) || candidateToken.includes(releaseToken);
+}
+
+function scoreMugiFolderName(name, releaseTokens) {
+  const tokens = mugiNormalizeTokens(name, '');
+  const matchedCount = releaseTokens.filter(t => tokens.some(ct => mugiTokenMatches(t, ct))).length;
+  return {
+    tokens,
+    matchedCount,
+    strong: releaseTokens.length > 0 && matchedCount === releaseTokens.length,
+  };
+}
+
+function mugiSubtitleFiles(entries) {
+  return entries
+    .filter(f => f && typeof f.name === 'string' && /\.(ass|srt|zip|rar|7z)$/i.test(f.name))
+    .filter(f => {
+      if (isUnsafeMugiName(f.name)) {
+        console.warn(`   ⚠️ Mugi worker: skipping unsafe file name "${f.name}"`);
+        return false;
+      }
+      return true;
+    });
+}
+
+function selectMugiFileForEpisode(files, targetEpNorm) {
+  if (targetEpNorm) {
+    const matched = files.filter(f => matchesEpisode(f.name, targetEpNorm));
+    return { chosen: matched.length ? pickMugiSubtitleFile(matched) : null, ambiguous: false };
+  }
+  if (files.length === 0) return { chosen: null, ambiguous: false };
+  if (files.length > 1) return { chosen: null, ambiguous: true };
+  return { chosen: files[0], ambiguous: false };
+}
+
+function buildMugiFileResult(folderSegments, chosen) {
+  const folderName = folderSegments[folderSegments.length - 1];
+  const encodedFolder = folderSegments.map(segment => encodeURIComponent(segment)).join('/');
+  const url = `${MUGI_WORKER_BASE}/0:/${encodedFolder}/${encodeURIComponent(chosen.name)}`;
+  if (!url.startsWith(`${MUGI_WORKER_BASE}/0:/`)) {
+    console.warn(`   ⚠️ Mugi worker: refusing to build unexpected URL for "${chosen.name}"`);
+    return null;
+  }
+  return {
+    url,
+    fileName: chosen.name,
+    folderName,
+    folderPath: folderSegments.slice(),
+  };
+}
+
 function pickMugiSubtitleFile(files) {
   const byExt = ext => files.find(f => new RegExp(`\\.${ext}$`, 'i').test(f.name));
   // Mugi's 42 MB .ass embeds fonts, so .ass is the right single-file choice.
   return byExt('ass') || byExt('srt') || files.find(f => /\.(?:zip|rar|7z)$/i.test(f.name)) || files[0] || null;
 }
 
+async function searchMugiFolderTree(segments, opts) {
+  const { releaseTokens, targetEpNorm, deadline, budget, visited, folderStrong } = opts;
+  const pathKey = segments.join('\u0000');
+  if (visited.has(pathKey)) return { result: null, ambiguous: false };
+  visited.add(pathKey);
+  if (Date.now() > deadline) {
+    console.warn(`   ⚠️ Mugi worker deadline exceeded before candidate "${segments[segments.length - 1]}"`);
+    return { result: null, ambiguous: false };
+  }
+
+  const entries = await fetchMugiListing(mugiWorkerFolderPath(segments), deadline, budget);
+  if (!entries) return { result: null, ambiguous: false };
+  const files = mugiSubtitleFiles(entries);
+
+  const childFolders = entries
+    .filter(entry => mugiIsFolderEntry(entry) && typeof entry.name === 'string' && entry.name.length > 0)
+    .filter(entry => {
+      if (isUnsafeMugiName(entry.name)) {
+        console.warn(`   ⚠️ Mugi worker: skipping unsafe folder name "${entry.name}"`);
+        return false;
+      }
+      return true;
+    })
+    .map(entry => {
+      const score = scoreMugiFolderName(entry.name, releaseTokens);
+      return { name: entry.name, ...score };
+    })
+    .filter(child => child.matchedCount > 0);
+  const byExtraTokens = (a, b) => (a.tokens.length - b.tokens.length) || a.name.localeCompare(b.name);
+  const strongChildren = childFolders.filter(child => child.strong).sort(byExtraTokens);
+  const weakChildren = childFolders
+    .filter(child => !child.strong)
+    .sort((a, b) => (b.matchedCount - a.matchedCount) || byExtraTokens(a, b));
+
+  // A strong folder's own title identifies the release; its direct subtitle
+  // files are authoritative. A weak container (e.g. "Monogatari Series" for
+  // "Wazamonogatari") descends into matching children first so a loose batch
+  // zip in the parent never shadows the exact nested release folder.
+  if (folderStrong) {
+    const selection = selectMugiFileForEpisode(files, targetEpNorm);
+    if (selection.chosen) {
+      const result = buildMugiFileResult(segments, selection.chosen);
+      if (result) return { result, ambiguous: false };
+    }
+    if (selection.ambiguous) {
+      console.warn(`   ⚠️ Mugi worker: multiple subtitle files in "${segments[segments.length - 1]}" with no target episode; ambiguous`);
+      return { result: null, ambiguous: true };
+    }
+  }
+
+  if (segments.length < MUGI_MAX_TREE_DEPTH) {
+    for (const child of [...strongChildren, ...weakChildren]) {
+      const res = await searchMugiFolderTree([...segments, child.name], {
+        ...opts,
+        folderStrong: child.strong,
+      });
+      if (res.result || res.ambiguous) return res;
+    }
+  }
+
+  if (!folderStrong && releaseTokens.length > 0) {
+    const strongLoose = files.filter(file => scoreMugiFolderName(file.name, releaseTokens).strong);
+    if (strongLoose.length > 0) {
+      const selection = selectMugiFileForEpisode(strongLoose, targetEpNorm);
+      if (selection.chosen) {
+        const result = buildMugiFileResult(segments, selection.chosen);
+        if (result) return { result, ambiguous: false };
+      }
+      if (selection.ambiguous) return { result: null, ambiguous: true };
+    }
+  }
+
+  return { result: null, ambiguous: false };
+}
+
 // Resolve a release to a single worker download URL. Never throws: any failure
 // logs a specific reason and returns null so the caller can fall through.
 export async function resolveMugiSubtitleFromWorker(releaseTitle, targetEp = null) {
   try {
+    mugiLastTransportFailed = false;
     if (mugiConsecutiveFailures >= MUGI_BREAKER_THRESHOLD) {
       if (!mugiBreakerWarned) {
         mugiBreakerWarned = true;
         console.warn(`   ⚠️ Mugi worker circuit breaker open after ${mugiConsecutiveFailures} consecutive failures; skipping worker resolution`);
       }
+      mugiLastTransportFailed = true;
       return null;
     }
 
     const deadline = Date.now() + 60_000;
     const targetEpStr = targetEp == null ? '' : String(targetEp);
+    const budget = { remaining: MUGI_MAX_LISTING_REQUESTS };
 
     const releaseTokens = mugiNormalizeTokens(releaseTitle, targetEpStr);
     if (releaseTokens.length === 0) {
@@ -462,70 +771,51 @@ export async function resolveMugiSubtitleFromWorker(releaseTitle, targetEp = nul
       return null;
     }
 
-    const rootNames = await getMugiRootNames(deadline);
-    if (!rootNames) return null;
+    const rootEntries = await getMugiRootEntries(deadline, budget);
+    if (!rootEntries) return null;
 
-    const candidates = rootNames
-      .map(name => ({ name, tokens: mugiNormalizeTokens(name, '') }))
-      .filter(c => releaseTokens.every(t => c.tokens.includes(t)))
-      .sort((a, b) => {
-        const diff = (a.tokens.length - releaseTokens.length) - (b.tokens.length - releaseTokens.length);
-        return diff !== 0 ? diff : a.name.localeCompare(b.name);
+    const scoredRoots = rootEntries
+      .map(entry => {
+        const score = scoreMugiFolderName(entry.name, releaseTokens);
+        return { name: entry.name, ...score };
       })
+      .filter(candidate => candidate.matchedCount > 0);
+    const byScore = (a, b) => {
+      const diff = (a.tokens.length - releaseTokens.length) - (b.tokens.length - releaseTokens.length);
+      return diff !== 0 ? diff : a.name.localeCompare(b.name);
+    };
+    const strongRoots = scoredRoots
+      .filter(candidate => candidate.strong)
+      .sort(byScore)
       .slice(0, MUGI_MAX_CANDIDATES);
+    const weakRoots = scoredRoots
+      .filter(candidate => !candidate.strong)
+      .sort((a, b) => (b.matchedCount - a.matchedCount) || byScore(a, b))
+      .slice(0, 3);
 
-    if (candidates.length === 0) {
+    if (strongRoots.length === 0 && weakRoots.length === 0) {
       console.warn(`   ⚠️ Mugi worker: no folder matched "${releaseTitle}" (${releaseTokens.join(' ')})`);
       return null;
     }
 
     const targetEpNorm = targetEpStr.replace(/^0+/, '') || (targetEpStr === '0' ? '0' : '');
+    const visited = new Set();
 
-    for (const candidate of candidates) {
-      if (Date.now() > deadline) {
-        console.warn(`   ⚠️ Mugi worker deadline exceeded before candidate "${candidate.name}"`);
-        return null;
-      }
+    for (const candidate of [...strongRoots, ...weakRoots]) {
       if (isUnsafeMugiName(candidate.name)) {
         console.warn(`   ⚠️ Mugi worker: skipping unsafe folder name "${candidate.name}"`);
         continue;
       }
-
-      const entries = await fetchMugiListing(`/0:/${encodeURIComponent(candidate.name)}/`, deadline);
-      if (!entries) continue;
-
-      const files = entries
-        .filter(f => f && typeof f.name === 'string' && /\.(ass|srt|zip|rar|7z)$/i.test(f.name))
-        .filter(f => {
-          if (isUnsafeMugiName(f.name)) {
-            console.warn(`   ⚠️ Mugi worker: skipping unsafe file name "${f.name}"`);
-            return false;
-          }
-          return true;
-        });
-
-      let matched;
-      if (targetEpNorm) {
-        matched = files.filter(f => matchesEpisode(f.name, targetEpNorm));
-        if (matched.length === 0) continue;
-      } else {
-        if (files.length === 0) continue;
-        if (files.length > 1) {
-          console.warn(`   ⚠️ Mugi worker: multiple subtitle files in "${candidate.name}" with no target episode; ambiguous`);
-          return null;
-        }
-        matched = files;
-      }
-
-      const chosen = pickMugiSubtitleFile(matched);
-      if (!chosen) continue;
-
-      const url = `${MUGI_WORKER_BASE}/0:/${encodeURIComponent(candidate.name)}/${encodeURIComponent(chosen.name)}`;
-      if (!url.startsWith(`${MUGI_WORKER_BASE}/0:/`)) {
-        console.warn(`   ⚠️ Mugi worker: refusing to build unexpected URL for "${chosen.name}"`);
-        continue;
-      }
-      return { url, fileName: chosen.name, folderName: candidate.name };
+      const res = await searchMugiFolderTree([candidate.name], {
+        releaseTokens,
+        targetEpNorm,
+        deadline,
+        budget,
+        visited,
+        folderStrong: candidate.strong,
+      });
+      if (res.result) return res.result;
+      if (res.ambiguous) return null;
     }
 
     console.warn(`   ⚠️ Mugi worker: no matching subtitle file in Mugi worker for "${releaseTitle}" ep ${targetEpStr}`);
@@ -534,6 +824,227 @@ export async function resolveMugiSubtitleFromWorker(releaseTitle, targetEp = nul
     console.warn(`   ⚠️ Mugi worker fallback failed for "${releaseTitle}": ${e.message}`);
     return null;
   }
+}
+
+function normalizeMugiEpisode(targetEp) {
+  const targetEpStr = targetEp == null ? '' : String(targetEp);
+  return targetEpStr.replace(/^0+/, '') || (targetEpStr === '0' ? '0' : '');
+}
+
+function parseMugiWorkerFolderUrl(workerUrl) {
+  let parsed;
+  try {
+    parsed = new URL(workerUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== MUGI_WORKER_HOST ||
+      parsed.port || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return null;
+  }
+  if (!parsed.pathname.startsWith('/0:/')) return null;
+  const rawSegments = parsed.pathname.slice('/0:/'.length).split('/').filter(s => s.length > 0);
+  if (rawSegments.length === 0) return null;
+  const decoded = [];
+  for (const raw of rawSegments) {
+    let segment;
+    try {
+      segment = decodeURIComponent(raw);
+    } catch {
+      return null;
+    }
+    if (isUnsafeMugiName(segment)) return null;
+    decoded.push(segment);
+  }
+  const last = decoded[decoded.length - 1];
+  const isFile = /\.(?:ass|srt|zip|rar|7z)$/i.test(last);
+  return {
+    folderSegments: isFile ? decoded.slice(0, -1) : decoded,
+    fileName: isFile ? last : null,
+  };
+}
+
+// Resolve a subtitle from an exact worker folder URL (from an expanded Mugi
+// shortener). This is deliberately not gated by the worker circuit breaker:
+// the page fallback exists precisely because plain worker resolution failed.
+async function resolveMugiWorkerDirectory(workerUrl, targetEp = null, { deadline = Date.now() + 60_000 } = {}) {
+  const parsed = parseMugiWorkerFolderUrl(workerUrl);
+  if (!parsed) {
+    console.warn('   ⚠️ Mugi page fallback: expanded link is not a Mugi worker folder URL');
+    return null;
+  }
+  const targetEpNorm = normalizeMugiEpisode(targetEp);
+  if (parsed.fileName) {
+    if (targetEpNorm && /\.(?:ass|srt)$/i.test(parsed.fileName) &&
+        !matchesEpisode(parsed.fileName, targetEpNorm)) {
+      return null;
+    }
+    const encodedFolder = parsed.folderSegments.map(segment => encodeURIComponent(segment)).join('/');
+    const url = `${MUGI_WORKER_BASE}/0:/${encodedFolder}/${encodeURIComponent(parsed.fileName)}`;
+    if (!url.startsWith(`${MUGI_WORKER_BASE}/0:/`)) return null;
+    return {
+      url,
+      fileName: parsed.fileName,
+      folderName: parsed.folderSegments[parsed.folderSegments.length - 1] || '',
+      folderPath: parsed.folderSegments.slice(),
+    };
+  }
+  if (parsed.folderSegments.length === 0) return null;
+  const budget = { remaining: MUGI_MAX_LISTING_REQUESTS };
+  const entries = await fetchMugiListing(mugiWorkerFolderPath(parsed.folderSegments), deadline, budget);
+  if (!entries) return null;
+  const files = mugiSubtitleFiles(entries);
+  const selection = selectMugiFileForEpisode(files, targetEpNorm);
+  if (selection.ambiguous) {
+    console.warn('   ⚠️ Mugi page fallback: multiple subtitle files in exact worker folder; ambiguous');
+    return null;
+  }
+  if (!selection.chosen) return null;
+  return buildMugiFileResult(parsed.folderSegments, selection.chosen);
+}
+
+function isMugiShortenerHost(url) {
+  try {
+    return new URL(url).hostname.toLowerCase() === MUGI_SHORTENER_HOST;
+  } catch {
+    return false;
+  }
+}
+
+// Only the two Mugi-owned https origins may be reached while expanding a
+// subtitle link. Anything else (a public lookalike, an internal address or a
+// downgraded scheme) is refused BEFORE any request is made to it.
+function isAllowedMugiLinkTarget(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password || parsed.port) return false;
+  const host = parsed.hostname.toLowerCase();
+  return host === MUGI_SHORTENER_HOST || host === MUGI_WORKER_HOST;
+}
+
+async function isAllowedMugiLinkTargetResolved(url, sourceUrl, lookup) {
+  if (!isAllowedMugiLinkTarget(url)) return false;
+  try {
+    return await isAllowedMetaRefreshTarget(url, sourceUrl, lookup);
+  } catch {
+    return false;
+  }
+}
+
+async function defaultMugiResolveShortLink(linkUrl, { lookup } = {}) {
+  if (!isMugiShortenerHost(linkUrl)) {
+    return isAllowedMugiLinkTarget(linkUrl) ? linkUrl : null;
+  }
+  let current = linkUrl;
+  for (let hop = 0; hop < 5; hop++) {
+    if (!(await isAllowedMugiLinkTargetResolved(current, current, lookup))) {
+      console.warn('   ⚠️ Mugi page fallback: refusing unsafe shortener target');
+      return null;
+    }
+    if (!isMugiShortenerHost(current)) return current;
+
+    let location = null;
+    try {
+      const res = await fetchWithTimeout(current, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: { 'User-Agent': UA },
+      }, 15_000);
+      if (res && res.status >= 300 && res.status < 400) {
+        location = res.headers?.get?.('location') || null;
+      }
+      try { await res?.body?.cancel?.(); } catch { }
+    } catch { }
+    if (!location) location = fetchRedirectLocationWithImpersonation(current);
+    if (!location) {
+      console.warn('   ⚠️ Mugi page fallback: shortener returned no safe redirect');
+      return null;
+    }
+    let next;
+    try {
+      next = new URL(location, current).toString();
+    } catch {
+      return null;
+    }
+    if (!isAllowedMugiLinkTarget(next) ||
+        !(await isAllowedMugiLinkTargetResolved(next, current, lookup))) {
+      console.warn('   ⚠️ Mugi page fallback: refusing unsafe shortener redirect target');
+      return null;
+    }
+    current = next;
+  }
+  return null;
+}
+
+function extractMugiPageSubtitleLinks(html) {
+  if (typeof html !== 'string' || !html) return [];
+  let $;
+  try {
+    $ = cheerio.load(html);
+  } catch {
+    return [];
+  }
+  const links = [];
+  const isSubtitleHeading = (text) =>
+    String(text || '').replace(/\s+/g, ' ').trim().includes('ملف الترجمة');
+  $('section').each((_, section) => {
+    const heading = $(section).find('h2').first().text();
+    if (!isSubtitleHeading(heading)) return;
+    $(section).find('a[href]').each((__, anchor) => {
+      const href = $(anchor).attr('href');
+      if (href && !links.includes(href)) links.push(href);
+    });
+  });
+  return links;
+}
+
+function isAllowedMugiPageUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' && !parsed.username && !parsed.password && isMugiHost(url);
+  } catch {
+    return false;
+  }
+}
+
+async function resolveMugiSubtitleFromPage(pageUrl, targetEp, options = {}) {
+  if (isRecoveryRedirectOption(options.redirect)) return null;
+  if (!isAllowedMugiPageUrl(pageUrl)) return null;
+  let html = null;
+  try {
+    html = await mugiPageFetchImpl(pageUrl, { recovery: false });
+  } catch (e) {
+    console.warn(`   ⚠️ Mugi page fallback fetch failed: ${e.message}`);
+    return null;
+  }
+  if (html && typeof html === 'object' && typeof html.html === 'string') html = html.html;
+  if (typeof html !== 'string' || !html) return null;
+
+  const links = extractMugiPageSubtitleLinks(html);
+  if (links.length === 0) {
+    console.warn('   ⚠️ Mugi page fallback: subtitle section link not found');
+    return null;
+  }
+  for (const href of links) {
+    const absolute = normaliseLinkUrl(href, pageUrl);
+    if (!absolute || !isAllowedMugiLinkTarget(absolute)) continue;
+    let expanded = null;
+    try {
+      expanded = await mugiShortLinkResolverImpl(absolute, { lookup: options.lookup });
+    } catch (e) {
+      console.warn(`   ⚠️ Mugi page fallback shortener failed: ${e.message}`);
+      continue;
+    }
+    if (!expanded) continue;
+    const resolved = await resolveMugiWorkerDirectory(expanded, targetEp);
+    if (resolved) return resolved;
+  }
+  return null;
 }
 
 const CELESTIAL_INDEX_BASE = 'https://subs.celestial-dragons.com/0:/';
@@ -1277,15 +1788,12 @@ function fetchHtmlWithCurl(url, cookieHeader = '') {
 
 export function fetchHtmlWithImpersonation(url, cookieHeader = '') {
   try {
-    const pythonCmd = process.platform === 'win32' ? 'python' : 'python3';
-    const scriptPath = path.resolve('scripts/cf_fetch.py');
-    if (!fs.existsSync(scriptPath)) return null;
-    const args = [scriptPath, url];
-    if (cookieHeader) args.push('--cookie', cookieHeader);
-    const result = execFileSync(pythonCmd, args, {
-      encoding: 'utf8',
-      timeout: 45_000,
-      maxBuffer: 10 * 1024 * 1024
+    const result = runCfFetchText({
+      url,
+      cookieHeader,
+      timeoutMs: 45_000,
+      maxBuffer: 10 * 1024 * 1024,
+      scriptPath: path.resolve('scripts/cf_fetch.py'),
     });
     if (result && result.length > 500) {
       return result;
@@ -1297,6 +1805,25 @@ export function fetchHtmlWithImpersonation(url, cookieHeader = '') {
     console.warn(`   ⚠️ curl_cffi impersonation failed for ${url}:`, e.message);
   }
   return null;
+}
+
+// Ask curl_cffi for only the Location of a single 3xx hop. The caller MUST
+// validate the returned URL (DNS-aware) before requesting it. Used for Mugi's
+// urls.mugi-subs.com shortener when Node fetch is blocked from the runner.
+function fetchRedirectLocationWithImpersonation(url) {
+  try {
+    const result = runCfFetchText({
+      url,
+      locationOnly: true,
+      timeoutMs: 30_000,
+      maxBuffer: 8 * 1024,
+      scriptPath: path.resolve('scripts/cf_fetch.py'),
+    });
+    const location = String(result || '').trim();
+    return /^https?:\/\//i.test(location) ? location : null;
+  } catch {
+    return null;
+  }
 }
 
 class SessionJar {
@@ -2540,28 +3067,38 @@ export async function scrapePostPage(pageUrl, siteConfig = null, targetEp = null
       effectiveEp = pageUrl.match(/[-_](\d{1,4})(?:\.html)?\/?(?:[?#]|$)/)?.[1] ?? null;
     }
 
+    const buildMugiPageData = (resolved, source) => ({
+      title: effectiveTitle,
+      pageUrl,
+      bestDownloadUrl: resolved.url,
+      source,
+      videoLinks: {
+        directSub: resolved.url,
+        fonts: null,
+        top4top: null,
+        mediafire: null,
+        mega: null,
+        drive: null,
+        proton: null,
+        pixeldrain: null,
+        torrent: null,
+        buzzheavier: null,
+        hevc: null,
+        h264: null
+      }
+    });
+
     const resolved = await resolveMugiSubtitleFromWorker(effectiveTitle, effectiveEp);
-    if (resolved) {
-      return {
-        title: effectiveTitle,
-        pageUrl,
-        bestDownloadUrl: resolved.url,
-        source: 'mugi-worker',
-        videoLinks: {
-          directSub: resolved.url,
-          fonts: null,
-          top4top: null,
-          mediafire: null,
-          mega: null,
-          drive: null,
-          proton: null,
-          pixeldrain: null,
-          torrent: null,
-          buzzheavier: null,
-          hevc: null,
-          h264: null
-        }
-      };
+    if (resolved) return buildMugiPageData(resolved, 'mugi-worker');
+
+    // Only when the worker transport itself failed (403 / network / breaker
+    // open). A healthy worker answering "no matching file" never triggers a
+    // blocked mugi-subs.com page fetch.
+    const workerTransportFailed = mugiLastTransportFailed ||
+      mugiConsecutiveFailures >= MUGI_BREAKER_THRESHOLD;
+    if (workerTransportFailed && !recoveryMode) {
+      const fromPage = await resolveMugiSubtitleFromPage(pageUrl, effectiveEp, options);
+      if (fromPage) return buildMugiPageData(fromPage, 'mugi-page');
     }
 
     console.warn(`   ⚠️ Mugi worker fallback found no subtitle for ${pageUrl}`);
